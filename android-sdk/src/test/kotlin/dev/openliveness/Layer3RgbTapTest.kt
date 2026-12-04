@@ -212,20 +212,30 @@ class Layer3RgbTapTest {
     }
 
     @Test
-    fun `null on inverted face width`() {
-        // L and R anchors swapped — face_width is negative. Would
-        // produce a negative ROI half-size and the integer-coerce math
-        // would yield malformed bounds. Null is safer than guessing.
+    fun `sideways face in sensor-raw buffer still produces a sample`() {
+        // On a rotated-270 portrait phone, MediaPipe returns landmarks
+        // in sensor-raw (sideways) coords — the face column runs along
+        // the raw bitmap's X axis, so anchors 234/454 stack vertically
+        // (Δx ≈ 0, Δy large). A width metric based on Δx alone would
+        // collapse ROIs to sub-pixel widths and starve Layer 3 (observed
+        // on-device: ~45 samples in 20s instead of ~600). The hypot-
+        // based face size keeps ROIs proportional to the real face.
         val w = 100
         val h = 100
-        val pixels = solidPixels(w, h, argb(128, 128, 128))
+        val pixels = solidPixels(w, h, argb(90, 100, 110))
         val pts = MutableList(FaceLandmarks.EXPECTED_COUNT) { FaceLandmark(0f, 0f) }
-        pts[SkinRegionExtractor.FACE_LEFT_ANCHOR] = FaceLandmark(0.70f, 0.50f)
-        pts[SkinRegionExtractor.FACE_RIGHT_ANCHOR] = FaceLandmark(0.30f, 0.50f)
-        pts[SkinRegionExtractor.FOREHEAD_LANDMARK] = FaceLandmark(0.50f, 0.20f)
-        pts[SkinRegionExtractor.LEFT_CHEEK_LANDMARK] = FaceLandmark(0.35f, 0.50f)
-        pts[SkinRegionExtractor.RIGHT_CHEEK_LANDMARK] = FaceLandmark(0.65f, 0.50f)
-        assertNull(SkinRegionExtractor.meanSkinRgb(pixels, w, h, FaceLandmarks(pts)))
+        // Anchors nearly on the same x — this is the pathological case
+        // that broke the old implementation.
+        pts[SkinRegionExtractor.FACE_LEFT_ANCHOR]  = FaceLandmark(0.50f, 0.30f)
+        pts[SkinRegionExtractor.FACE_RIGHT_ANCHOR] = FaceLandmark(0.50f, 0.70f)
+        // ROI centroids distributed along the face column (same x).
+        pts[SkinRegionExtractor.FOREHEAD_LANDMARK]    = FaceLandmark(0.50f, 0.25f)
+        pts[SkinRegionExtractor.LEFT_CHEEK_LANDMARK]  = FaceLandmark(0.50f, 0.45f)
+        pts[SkinRegionExtractor.RIGHT_CHEEK_LANDMARK] = FaceLandmark(0.50f, 0.55f)
+        val rgb = SkinRegionExtractor.meanSkinRgb(pixels, w, h, FaceLandmarks(pts))!!
+        assertEquals(90f, rgb[0], 0.01f)
+        assertEquals(100f, rgb[1], 0.01f)
+        assertEquals(110f, rgb[2], 0.01f)
     }
 
     @Test

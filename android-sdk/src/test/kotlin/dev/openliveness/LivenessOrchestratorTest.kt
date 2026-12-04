@@ -218,7 +218,7 @@ class LivenessOrchestratorTest {
     // vote on a signal that simply wasn't measurable.
 
     @Test
-    fun `layer3 abstention with strong others passes under renormalization`() {
+    fun `layer3 abstention with strong others passes but downgrades to software_only`() {
         // v0.2.0 calibration: when L3 abstains (null compute →
         // !pulse && !bpmInRange && confidence≈0), its weight is dropped
         // and the remaining four weights renormalize to sum to 1.0.
@@ -227,9 +227,13 @@ class LivenessOrchestratorTest {
         // signal that simply wasn't measurable. Arithmetic:
         //   remaining = 0.50 + 0.15 + 0.00 + 0.25 = 0.90
         //   weighted  = 0.9 * (0.50+0.15+0.00+0.25)/0.90 = 0.9 → pass
-        // Previously (Phase 4 Step 5) this test asserted "inconclusive"
-        // under the old weights where L3=0.25 and no renormalization;
-        // it flipped to "pass" the same PR the calibration shipped.
+        //
+        // v0.2.1 screen-attack hardening: decision stays "pass" (so a
+        // legitimate user with a weak rPPG signal — dark skin in low
+        // light, cold hands — isn't blocked outright), but the assurance
+        // level drops to software_only. The IAL2 gate now requires an
+        // actual L3 vote, so a screen-replay attack that silently removes
+        // L3 via renormalization can't earn bank-grade assurance.
         val s = fullPass().copy(
             layer2ChallengeScore = 0.9f,
             layer3PulseDetected = false,
@@ -243,11 +247,11 @@ class LivenessOrchestratorTest {
             s, AmbientConditions(), hardwareAttestationVerified = true
         )
         assertEquals("pass", r.decision)
-        assertEquals("IAL2", r.assuranceLevel)
+        assertEquals("software_only", r.assuranceLevel)
     }
 
     @Test
-    fun `layer3 compute failure under low light still passes with strong others`() {
+    fun `layer3 compute failure under low light passes as software_only`() {
         // Low-light weight set + L3 abstention renormalization under v0.2.0.
         // Under low light: L2=0.50, L3=0.10, L4lbp=0.10, L4f=0.00, L5=0.30.
         // L3 abstains (confidence=0 + both flags false) so its 0.10 drops
@@ -257,6 +261,12 @@ class LivenessOrchestratorTest {
         // rPPG failure in a dim room does not single-handedly doom the
         // session — that's the composition of low-light reweighting +
         // abstention renorm working together.
+        //
+        // v0.2.1: dim-room L3 failure now blocks IAL2 (same gate as the
+        // screen-attack case — the orchestrator can't distinguish them).
+        // A real user in bad light trades bank-grade assurance for still-
+        // passing liveness; raising ambient light then re-running the
+        // session is the recovery path.
         val s = fullPass().copy(
             layer2ChallengeScore = 0.9f,
             layer3PulseDetected = false,
@@ -273,19 +283,57 @@ class LivenessOrchestratorTest {
             s, amb, hardwareAttestationVerified = true
         )
         assertEquals("pass", r.decision)
-        assertEquals("IAL2", r.assuranceLevel)
+        assertEquals("software_only", r.assuranceLevel)
     }
 
     @Test
-    fun `layer3 booleans do not affect decision - only confidence does`() {
-        // Drift guard: the orchestrator never reads the two L3 booleans
-        // (pulseDetected, bpmInRange). It reads confidence into the
-        // weighted sum directly and into isLayer3Abstaining; neither
-        // path touches the flags. The Python mirror's LayerScores
-        // doesn't even carry these fields, so a future refactor that
-        // starts hard-gating on the booleans would break cross-platform
-        // parity. Flip both flags across all four permutations with
-        // confidence fixed at 0.9 — decision must stay identical.
+    fun `screen-replay attack cannot earn IAL2 even with hardware attestation`() {
+        // The scenario the v0.2.1 IAL2 gate was built to block: an
+        // attacker holds phone-B showing a live camera feed up to
+        // phone-A running the SDK. L2 passes (real blink/gaze geometry
+        // on the display), L4 passes (phone screens look face-like
+        // enough at viewing distance), L5 passes (real face motion on
+        // the screen → real micro-movement), but L3 can't measure pulse
+        // through a display → confidence=0 → abstention. Pre-hardening,
+        // the abstention renorm let this ride all the way to IAL2. Now
+        // it caps at software_only. Hardware attestation is explicitly
+        // TRUE here to prove the new L3 gate — not the hw gate — is
+        // what blocks IAL2 on the screen-replay path.
+        val screenReplay = LayerScores(
+            layer2ChallengeCompleted = true,
+            layer2ChallengeScore = 0.9f,
+            layer3PulseDetected = false,
+            layer3BpmInRange = false,
+            layer3RppgConfidence = 0f,
+            layer4LbpScore = 0.9f,
+            layer4FourierScore = 0.0f,
+            layer5BehavioralScore = 0.9f,
+            layer5MicrosaccadeDetected = true,
+        )
+        val r = LivenessOrchestrator().orchestrate(
+            screenReplay, AmbientConditions(), hardwareAttestationVerified = true
+        )
+        assertEquals(
+            "pass", r.decision,
+            "decision still passes (L2+L4+L5 all strong under abstention renorm); the " +
+            "gate that blocks IAL2 must be the L3-vote requirement, not the decision."
+        )
+        assertEquals(
+            "software_only", r.assuranceLevel,
+            "a session where Layer 3 silently abstained must never earn IAL2 even " +
+            "with hardware attestation — that's the screen-replay path this gate closes."
+        )
+    }
+
+    @Test
+    fun `layer3 booleans do not affect decision when confidence is well above abstention floor`() {
+        // The orchestrator reads `layer3PulseDetected` only inside
+        // `isLayer3Abstaining`, which gates on confidence < EPS as its
+        // first clause. With confidence fixed at 0.9 (well above EPS)
+        // the boolean path is unreachable and the decision must be
+        // invariant to both flags. The companion test below exercises
+        // the confidence=0 path where `pulseDetected` DOES flip the
+        // decision (the 2026-12-03 photo-attack regression gate).
         val baseline = fullPass()
         val baseR = LivenessOrchestrator().orchestrate(
             baseline, AmbientConditions(), hardwareAttestationVerified = true
@@ -301,11 +349,63 @@ class LivenessOrchestratorTest {
                 )
                 assertEquals(
                     baseR.decision, r.decision,
-                    "pulse=$pulse inRange=$inRange should not shift decision"
+                    "pulse=$pulse inRange=$inRange should not shift decision when confidence=0.9"
                 )
                 assertEquals(baseR.assuranceLevel, r.assuranceLevel)
             }
         }
+    }
+
+    @Test
+    fun `l3 pulse detected with confidence zero is a zero-vote not an abstention`() {
+        // 2026-12-03 photo-attack regression: task #330's BPM-in-range
+        // gate zeroes L3 confidence on a photo sway (41.8-BPM motion).
+        // Pre-fix, `isLayer3Abstaining` keyed on confidence alone, so
+        // this looked identical to "L3 saw nothing" and the weight got
+        // renormalized out of the sum. Post-fix the second clause
+        // (!pulseDetected) keeps L3 in the sum at its base weight,
+        // dragging the weighted score down.
+        //
+        // Setup mirrors the 2026-12-03 live log at low light. Under
+        // (a) only the photo still passes at 0.765 — a 0.015 margin
+        // above PASS_THRESHOLD=0.75. L5 falsely firing at 1.0 on the
+        // photo sway is the load-bearing signal we need to fix next;
+        // this test documents the gap.
+        val attack = LayerScores(
+            layer2ChallengeCompleted = true,
+            layer2ChallengeScore = 0.9f,
+            layer3PulseDetected = true,       // L3 ran; motion-not-pulse
+            layer3BpmInRange = false,
+            layer3RppgConfidence = 0f,        // task #330 gate zeroed it
+            layer4LbpScore = 0.15f,
+            layer4FourierScore = 0.155f,
+            layer5BehavioralScore = 1.0f,
+            layer5MicrosaccadeDetected = true,
+        )
+        val lowLight = AmbientConditions(
+            lowLightDetected = true, motionDetected = false, frontCameraConfirmed = true
+        )
+        val r = LivenessOrchestrator().orchestrate(
+            attack, lowLight, hardwareAttestationVerified = true
+        )
+        // Flip the same scores with pulseDetected=false (pure
+        // abstention) to prove the boolean shifts the weighted sum.
+        val abstention = attack.copy(layer3PulseDetected = false)
+        val rAbst = LivenessOrchestrator().orchestrate(
+            abstention, lowLight, hardwareAttestationVerified = true
+        )
+        // Both land at "pass" under these specific numbers — (a)
+        // narrows the gap but doesn't close it. The real gate against
+        // this pattern is a working L5 microsaccade detector.
+        assertEquals(
+            "pass", r.decision,
+            "(a) alone does not close the lbp=0.15/L5=1.0 gap; " +
+            "L5 microsaccade false-fire on photo sway is the next lever."
+        )
+        assertEquals(
+            "pass", rAbst.decision,
+            "pre-fix behavior: abstention renorm let this pass at 0.861."
+        )
     }
 
     // MARK: - Sample-app Layer-3/4 wiring regression + v0.2.0 calibration
@@ -386,7 +486,7 @@ class LivenessOrchestratorTest {
     @Test
     fun `live user with L3 abstaining and realistic L4 passes under v0_2_0 calibration`() {
         // The scenario the v0.2.0 calibration was built to fix: a real
-        // user whose 10-second capture window is too short for
+        // user whose 12-second capture window is too short for
         // Layer3RPPG.compute() to lock a pulse (MIN_SAMPLES_NORMAL not
         // met → null → 0 confidence + both flags false), and Layer 4
         // lands at ~0.5 on a face outside the MSU-MFSD training

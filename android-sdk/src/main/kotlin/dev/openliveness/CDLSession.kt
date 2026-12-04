@@ -17,8 +17,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -104,6 +106,18 @@ class CDLSession(
      *  touch Views must post to main themselves. Default null so unit
      *  tests and headless callers aren't forced to supply one. */
     private val onProgress: ((progress: Float, currentLayer: String) -> Unit)? = null,
+    /** Upper bound on how long [runLiveness] keeps the camera stream
+     *  open AFTER the Layer-2 challenge completes, waiting for Layer-3
+     *  POS-rPPG to accumulate [Layer3RPPG.MIN_SAMPLES_NORMAL] (or
+     *  _LOW_LIGHT) samples. Needed because the challenge can finish in
+     *  under 3s while Layer 3 needs ≥10s of frames to lock a pulse —
+     *  without this wait, Layer 3 silently abstains and a screen-
+     *  replay attack bypasses the one defense designed to spot screens
+     *  (displays have no blood flow). Overridable so JVM unit tests
+     *  with FakeStream (which never pushes samples via CameraX) can
+     *  pass 0 to skip the wait entirely; production callers must use
+     *  the default. */
+    private val layer3CaptureExtensionMs: Long = DEFAULT_LAYER3_CAPTURE_EXTENSION_MS,
 ) {
 
     // Pin to applicationContext so the session never retains an Activity.
@@ -201,6 +215,18 @@ class CDLSession(
         // samples from the earlier run. Calling reset() also clears the
         // finalised latch so a fresh buffer actually accepts samples.
         layer3.reset()
+        Log.d(LOG_TAG, "l3 gate: CLOSE (reset, sampleCount=${layer3.sampleCount})")
+        // Close the Layer-3 ingest gate for the active-challenge window.
+        // Deliberate head-rotation / blink / smile motion lands in the
+        // POS-rPPG FFT as broadband noise in 0.7-3 Hz and pins SNR below
+        // the 3 dB detection threshold — observed on-device as L3
+        // abstaining even after the 20s extension window, because the
+        // extension FFT still sees the motion-contaminated prefix. Gating
+        // those frames OUT at ingest means compute() runs on the clean
+        // post-challenge window only. Reopened the instant runner.run()
+        // returns so [awaitLayer3Samples]'s polling window actually
+        // receives samples.
+        layer3.setGateOpen(false)
         val stream = landmarkStream
         val sequencer = ChallengeSequencer.fromWire(payload.challenge_sequence)
         val layer5 = Layer5Behavioral()
@@ -215,7 +241,33 @@ class CDLSession(
             }
         }
         val result = try {
-            runner.run()
+            val challengeResult = runner.run()
+            // Challenge is over — open the ingest gate so the extension
+            // window (and any late analyzer-thread frames, if the
+            // challenge failed and we skip the extension) can contribute
+            // to the FFT. See the setGateOpen(false) call above.
+            layer3.setGateOpen(true)
+            Log.d(LOG_TAG, "l3 gate: OPEN (post-challenge, sampleCount=${layer3.sampleCount} completed=${challengeResult.completed})")
+            // v0.2.1 screen-attack hardening: after the challenge
+            // completes, keep the stream open (and the CameraX analyzer
+            // pumping frames into [layer3] via rgbSink) until Layer-3
+            // POS-rPPG has enough samples to produce a real vote. The
+            // challenge can finish in under 3s — at 30fps that leaves
+            // Layer 3 at ~90 samples, well below MIN_SAMPLES_NORMAL=360
+            // — so compute() would return null → confidence=0 →
+            // isLayer3Abstaining → L3 renormalized out of the weighted
+            // sum. A screen-replay attack (attacker's phone showing a
+            // live camera feed pointed at the victim's SDK) exploits
+            // that silent abstention: L2/L4/L5 can pass on a display,
+            // but no display has blood flow. Giving Layer 3 a real
+            // chance to vote closes the gap. Only waits when the
+            // challenge actually completed — a timed-out / failed
+            // challenge already short-circuits the orchestrator's
+            // hard-fail path, so the extra wait would be pure latency.
+            if (challengeResult.completed && layer3CaptureExtensionMs > 0) {
+                awaitLayer3Samples(ambient.lowLightDetected)
+            }
+            challengeResult
         } finally {
             // Release MediaPipe FaceLandmarker + result channel the
             // moment the sequencer finishes (or the stream errors out).
@@ -232,6 +284,7 @@ class CDLSession(
         // the snapshot. A null result (not enough samples / degenerate
         // signal) collapses to pulseDetected=false + confidence=0f,
         // which is the honest-failure signal the server expects.
+        Log.d(LOG_TAG, "l3 compute: sampleCount=${layer3.sampleCount} lowLight=${ambient.lowLightDetected}")
         val layer3Result = layer3.compute(ambient.lowLightDetected)
         // Block briefly so Layer 4 can land at least one inference before
         // we snapshot its scores. The ~3.8s DFT runs asynchronously on
@@ -257,15 +310,37 @@ class CDLSession(
             layer5BehavioralScore = layer5.behavioralScore,
             layer5MicrosaccadeDetected = layer5.microsaccadeDetected,
         )
-        // Surface meanDisp + motionVariance inline for tuning the
-        // rigid-body gate from device logs. Not part of the attestation
-        // schema — the gate already folds both into behavioralScore.
+        // Surface meanDisp inline for post-mortem telemetry. Not part of
+        // the attestation schema — behavioralScore already encodes the
+        // ladder's decision.
         Log.d(
             LOG_TAG,
-            "l5 meanDisp=${"%.2e".format(layer5.meanDisplacement)} " +
-                "motion variance=${"%.2e".format(layer5.motionVariance)}"
+            "l5 meanDisp=${"%.2e".format(layer5.meanDisplacement)}"
         )
         return scores to result
+    }
+
+    /**
+     * Suspend until [layer3] has at least `MIN_SAMPLES_NORMAL` (or
+     * `MIN_SAMPLES_LOW_LIGHT`) samples, or [layer3CaptureExtensionMs]
+     * elapses. Polls `layer3.sampleCount` at [LAYER3_POLL_INTERVAL_MS]
+     * because CameraX pushes frames into Layer-3 via the analyzer
+     * thread, not via `nextFrame()` — a `while (nextFrame() != null)`
+     * pump would block on the result channel instead. On timeout we
+     * fall through: [Layer3RPPG.compute] will return null, CDLSession
+     * publishes confidence=0, and the orchestrator's screen-attack
+     * hardening treats the abstention as an IAL2 blocker. So an
+     * attacker who holds a screen past the extended window still can't
+     * earn IAL2; the timeout just caps session latency.
+     */
+    private suspend fun awaitLayer3Samples(lowLight: Boolean) {
+        val minSamples = if (lowLight) Layer3RPPG.MIN_SAMPLES_LOW_LIGHT
+                                        else Layer3RPPG.MIN_SAMPLES_NORMAL
+        withTimeoutOrNull(layer3CaptureExtensionMs) {
+            while (layer3.sampleCount < minSamples) {
+                delay(LAYER3_POLL_INTERVAL_MS)
+            }
+        }
     }
 
     /**
@@ -454,6 +529,24 @@ class CDLSession(
          *  ships the baseline 0.85, same as a session that never produced
          *  a face — the relay's threshold then decides. */
         internal const val LAYER4_INFERENCE_WAIT_MS: Long = 5_000
+
+        /** Default post-challenge wait so Layer-3 POS-rPPG can reach
+         *  [Layer3RPPG.MIN_SAMPLES_NORMAL] (360 samples ≈ 12s at 30fps)
+         *  or [Layer3RPPG.MIN_SAMPLES_LOW_LIGHT] (600 samples ≈ 20s).
+         *  22s covers the low-light worst case with margin — observed
+         *  on-device at ~29.95 fps the 20s cap landed us 1 frame short
+         *  (599 of 600 samples) in every low-light run. 2s of headroom
+         *  gives ~60 extra frames vs needing 1, so transient fps dips
+         *  don't starve compute(). Normal-light sessions exit the wait
+         *  much earlier when the 360-sample threshold hits. See
+         *  [awaitLayer3Samples] for the full rationale. */
+        const val DEFAULT_LAYER3_CAPTURE_EXTENSION_MS: Long = 22_000
+
+        /** Poll cadence inside [awaitLayer3Samples]. 10 Hz is cheap
+         *  (one AtomicInt read + a 100ms coroutine sleep) and gives
+         *  the wait sub-150ms tail latency once the sample buffer
+         *  tips over the threshold. */
+        private const val LAYER3_POLL_INTERVAL_MS: Long = 100
 
         /**
          * Derives the Play Integrity Standard `requestHash` from the server-

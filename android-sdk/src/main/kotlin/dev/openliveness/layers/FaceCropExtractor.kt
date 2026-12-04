@@ -178,4 +178,64 @@ object FaceCropExtractor {
         val b = (argb and 0xFF).toFloat()
         return LUMA_R * r + LUMA_G * g + LUMA_B * b
     }
+
+    /**
+     * Rotate a square `size × size` row-major gray buffer by
+     * [rotationDegrees] (CCW, same convention as CameraX's
+     * `ImageInfo.rotationDegrees` and MediaPipe's
+     * `ImageProcessingOptions.setRotationDegrees`). Returns a new buffer;
+     * the input is not mutated.
+     *
+     * **Why L4 needs this:** [extractGrayFaceCrop] produces a crop in the
+     * sensor-raw bitmap's orientation — so on a portrait phone where the
+     * sensor is rotated 270°, the face appears lying on its side inside
+     * the 80×80 output. LBP was trained on upright faces in MSU-MFSD, so
+     * a sideways crop silently collapses the Dense score. Rotating the
+     * crop here is cheaper than rotating the whole source bitmap: 6400
+     * ops at 1 Hz vs 640×480 ARGB ops per frame.
+     *
+     * Accepts 0 / 90 / 180 / 270. Returns the input array unchanged on
+     * 0; returns null on any other value (a defensive guard, since
+     * CameraX only ever emits one of those four).
+     */
+    fun rotateGrayCrop(src: FloatArray, size: Int, rotationDegrees: Int): FloatArray? {
+        if (size <= 0 || src.size < size * size) return null
+        if (rotationDegrees == 0) return src
+        val m = size - 1
+        val out = FloatArray(size * size)
+        // Rotation formulas match [faceLandmarksFromXYZ]'s landmark
+        // transform exactly, applied to pixel indices instead of
+        // normalized coords. Each case verified against a 3×3 trace
+        // (A B C / D E F / G H I → …) in the companion test.
+        when (rotationDegrees) {
+            // rot=90  (landmark (x, y) → (1 - y, x); visual 90° CW):
+            //   out[y, x] = src[m - x, y]
+            90 -> {
+                for (y in 0 until size) {
+                    for (x in 0 until size) {
+                        out[y * size + x] = src[(m - x) * size + y]
+                    }
+                }
+            }
+            // rot=180: out[y, x] = src[m - y, m - x]
+            180 -> {
+                for (y in 0 until size) {
+                    for (x in 0 until size) {
+                        out[y * size + x] = src[(m - y) * size + (m - x)]
+                    }
+                }
+            }
+            // rot=270 (landmark (x, y) → (y, 1 - x); visual 90° CCW):
+            //   out[y, x] = src[x, m - y]
+            270 -> {
+                for (y in 0 until size) {
+                    for (x in 0 until size) {
+                        out[y * size + x] = src[x * size + (m - y)]
+                    }
+                }
+            }
+            else -> return null
+        }
+        return out
+    }
 }

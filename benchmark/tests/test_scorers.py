@@ -190,7 +190,7 @@ def test_pos_rppg_scorer_missing_scipy_raises_runtime_error(monkeypatch):
 
 
 def test_pos_rppg_scorer_short_signal_returns_zero():
-    # Below MIN_SAMPLES_NORMAL (300) → pos_rppg returns None → scorer
+    # Below MIN_SAMPLES_NORMAL (360) → pos_rppg returns None → scorer
     # maps to 0.0. This is the "no pulse detected → attack" convention
     # the mobile Layer 3 enforces; a NaN leak here would silently
     # corrupt the AUC calculation.

@@ -71,6 +71,16 @@ class LayerScores:
     layer4_lbp_score: float
     layer4_fourier_score: float
     layer5_behavioral_score: float
+    # Added 2026-12-03 to distinguish "L3 saw nothing" (true abstention)
+    # from "L3 ran and rejected the signal as motion-not-pulse" (the
+    # task #330 BPM-in-range gate fires: pulse_detected=True yet
+    # confidence=0). Pre-2026-12-03 both collapsed to confidence<EPS →
+    # abstention → L3 renormalized out of the weighted sum, silently
+    # discarding the only layer that voted against the attack. Default
+    # False so older fixtures (which omit the field) keep their prior
+    # abstention behavior unchanged. Mirror of
+    # LayerScores.layer3PulseDetected in Kotlin.
+    layer3_pulse_detected: bool = False
 
 
 @dataclass
@@ -125,13 +135,21 @@ def is_layer3_abstaining(layer_scores: LayerScores) -> bool:
     """Detect Layer-3 abstention. The on-device Layer3RPPG.compute()
     returns null when it can't lock a pulse (MIN_SAMPLES_NORMAL not met,
     zero-mean/zero-std guards, SNR under threshold); CDLSession then
-    publishes confidence=0. Keyed on confidence alone so the Python
-    LayerScores (which doesn't carry pulse_detected / bpm_in_range)
-    matches the Kotlin check exactly. The attestation JSON also doesn't
-    carry those booleans, so a future server-side mirror of this check
-    would have no additional information to use.
+    publishes confidence=0 AND pulse_detected=False. Narrowed
+    2026-12-03 to also require pulse_detected=False: when the task
+    #330 BPM-in-range gate zeroes confidence on a photo sway (pulse
+    detected, bpm outside 45-110 → confidence forced to 0), that's a
+    POSITIVE spoof vote, not an abstention — treating it as abstention
+    renormalized L3's weight out and let a held photo pass at 0.836
+    on 2026-12-03. Now: confidence<EPS AND NOT pulse_detected → true
+    abstention (renormalize away); confidence<EPS AND pulse_detected
+    → 0-vote (stays in sum, drags it down). Must match Kotlin
+    isLayer3Abstaining exactly.
     """
-    return layer_scores.layer3_rppg_confidence < LAYER3_ABSTAIN_EPS
+    return (
+        layer_scores.layer3_rppg_confidence < LAYER3_ABSTAIN_EPS
+        and not layer_scores.layer3_pulse_detected
+    )
 
 
 def effective_weights(
@@ -199,12 +217,26 @@ def orchestrate(
     else:
         decision = "fail"
 
-    # Spec §1673-1681: IAL2 iff hw attestation verified AND pass. The
-    # v1.0 orchestrator never emits "IAL1"; the schema accepts it for
-    # forward compatibility only.
+    # Spec §1673-1681 + v0.2.1 screen-attack hardening: IAL2 requires
+    # (1) hw attestation verified, (2) decision == "pass", AND
+    # (3) Layer 3 (POS-rPPG) actually voted — not silently abstained.
+    # Pre-hardening, a screen-replay attack (attacker's phone showing a
+    # live camera feed) would defeat L2/L4/L5 but never produce a pulse;
+    # Layer 3's compute() returned null → confidence=0 → is_layer3_abstaining
+    # kicked in → L3's weight was renormalized out of the sum → pass →
+    # IAL2. Requiring an L3 vote closes that silently-removed-defense
+    # path: a screen-replay can still earn software_only, but not
+    # bank-grade assurance. Legitimate L3 abstentions (very dark skin +
+    # low light, cold hands, obese users) also drop to software_only —
+    # the right tradeoff for IAL2. "IAL1" is reserved in the schema but
+    # never produced by v1.0 orchestrator.
     assurance = (
         "IAL2"
-        if (hardware_attestation_verified and decision == "pass")
+        if (
+            hardware_attestation_verified
+            and decision == "pass"
+            and not is_layer3_abstaining(layer_scores)
+        )
         else "software_only"
     )
     return LivenessResult(

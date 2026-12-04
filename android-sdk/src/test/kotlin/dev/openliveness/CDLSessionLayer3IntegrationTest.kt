@@ -116,6 +116,18 @@ class CDLSessionLayer3IntegrationTest {
      * 6 seconds — under the sequencer's 8s timeout, so the Layer-2 pump
      * drains the whole stream rather than cutting off at the timeout
      * boundary and leaving the Layer-3 buffer short of MIN_SAMPLES_NORMAL.
+     *
+     * **L3 ingest gate**: CDLSession closes Layer3RPPG's ingest gate for
+     * the duration of `runner.run()` — motion-period frames must not enter
+     * the FFT buffer. That means samples pushed via [nextFrame] above are
+     * dropped on the floor by the gate. To preserve the end-to-end
+     * pulse-detection assertion, this stream also replays the full sample
+     * window from [close], which runs in CDLSession's `finally` AFTER the
+     * sequencer has returned and the gate has re-opened. The close()
+     * replay models what the real CameraX analyzer thread does on-device:
+     * it keeps pumping skin-region frames into Layer3RPPG past the end of
+     * the Layer-2 challenge, filling the clean post-challenge window the
+     * DFT actually runs on.
      */
     private class ScriptedPulseStream(
         private val nSamples: Int,
@@ -133,8 +145,26 @@ class CDLSessionLayer3IntegrationTest {
             // Push the scripted RGB first so the ordering matches the
             // production MediaPipeLandmarkStream.analyze path (which
             // dispatches rgbSink.onSample before returning the frame).
+            // During runner.run() the L3 gate is CLOSED, so these are
+            // dropped — see the close() replay below.
             rgbChannelAt(idx)?.let { rgbSink?.onSample(it) }
             return LandmarkFrame(face, idx * dt)
+        }
+
+        override fun close() {
+            // Replay the full sample window into the sink AFTER the
+            // sequencer has returned — by now CDLSession has re-opened
+            // the L3 ingest gate, so these samples are the ones that
+            // actually reach the POS/DFT compute. Models the real
+            // CameraX analyzer behavior: frames continue to arrive past
+            // the Layer-2 challenge boundary, forming the clean
+            // post-challenge window the DFT runs on. A null from
+            // rgbChannelAt (as the no-RGB-samples test uses) remains a
+            // no-op, so that honest-failure test still asserts
+            // sampleCount == 0.
+            for (idx in 0 until nSamples) {
+                rgbChannelAt(idx)?.let { rgbSink?.onSample(it) }
+            }
         }
     }
 
@@ -191,15 +221,15 @@ class CDLSessionLayer3IntegrationTest {
         assertTrue(scores.layer3PulseDetected, "pure 1Hz sine must register as a pulse")
         assertTrue(scores.layer3BpmInRange, "60 BPM must land inside [50, 110]")
         // Pure-sine SNR is bounded by 10·log10(in-band bin count). At
-        // fs=50 Hz, n=300 the in-band mask (0.7-3.0 Hz) covers ~15 bins
-        // → SNR ~11.8 dB → confidence ~0.88 after the (snrDb−3)/10 ramp.
-        // We deliberately don't match the fs=30 unit test's saturating
-        // 1.0 (that case covers ~24 in-band bins) because this test's
-        // fs must stay above 37.5 Hz to keep 300 samples under the
-        // sequencer's 8s timeout. The lower bound is 0.80 — far enough
-        // above the pre-Phase-4 stub constant (0.85 would be flaky) to
-        // prove we're reading real DFT output, with headroom for float
-        // round-off in the DFT.
+        // fs=50 Hz, n=MIN_SAMPLES_NORMAL the in-band mask (0.7-3.0 Hz)
+        // covers ~17 bins → SNR ~12.2 dB → confidence ~0.92 after the
+        // (snrDb−3)/10 ramp. We deliberately don't match the fs=30 unit
+        // test's saturating 1.0 (that case covers ~27 in-band bins)
+        // because this test's fs must stay above 45 Hz to keep
+        // MIN_SAMPLES_NORMAL (360) under the sequencer's 8s timeout.
+        // The lower bound is 0.80 — far enough above the pre-Phase-4
+        // stub constant (0.85 would be flaky) to prove we're reading
+        // real DFT output, with headroom for float round-off in the DFT.
         assertTrue(
             scores.layer3RppgConfidence > 0.80f,
             "confidence must reflect real DFT output; got ${scores.layer3RppgConfidence}"
@@ -220,8 +250,9 @@ class CDLSessionLayer3IntegrationTest {
         assertFalse(scores.layer5MicrosaccadeDetected,
             "static iris landmarks must not trip the microsaccade detector")
 
-        // The Layer3RPPG buffer should be fully drained (300 samples from
-        // the stream, all accepted — no late races, no finalisation drops).
+        // The Layer3RPPG buffer should be fully drained (MIN_SAMPLES_NORMAL
+        // samples from the stream, all accepted — no late races, no
+        // finalisation drops).
         // sampleCount == n is also the "no cross-session leak" assertion:
         // runLiveness's layer3.reset() at session start cleared the fresh
         // instance to 0, and nothing but the scripted frames contributed.

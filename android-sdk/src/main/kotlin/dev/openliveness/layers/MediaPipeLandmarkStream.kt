@@ -9,10 +9,10 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
-import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -51,17 +51,26 @@ class MediaPipeLandmarkStream private constructor(
      *  the Layer3RPPG it was handed is the SAME sink receiving frames,
      *  not a drift-silent second instance. */
     override val rgbSink: RGBSampleSink?,
-    /** Shared with the result listener so analyze() can read the most
-     *  recently detected landmarks for its RGB ROI math. One-frame lag
-     *  (<33ms at 30fps) is well below the pulse band Layer 3 operates
-     *  in (0.7-3 Hz → period 333-1430ms), so the lag doesn't degrade
-     *  signal; it just avoids buffering bitmaps keyed by timestamp. */
+    /** Shared with the result listener so [analyze] can read the most
+     *  recently detected landmarks for its RGB + face-crop ROI math.
+     *  One-frame lag (<33ms at 30fps) is well below the pulse band
+     *  Layer 3 operates in (0.7-3 Hz → period 333-1430ms), so the lag
+     *  doesn't degrade signal; it just avoids buffering bitmaps keyed
+     *  by timestamp.
+     *
+     *  **Coordinate space**: these landmarks are in the **sensor-raw
+     *  frame** — i.e., *un-rotated, un-mirrored*, matching the raw
+     *  bitmap's pixel grid directly. The transformed (upright +
+     *  mirrored) landmarks the gesture detectors consume are shipped
+     *  separately via the result channel. Keeping the two spaces
+     *  distinct lets pixel-ROI code index into the sensor-raw bitmap
+     *  without carrying a rotation-aware extractor path. */
     private val latestLandmarks: AtomicReference<FaceLandmarks?>,
-    /** Carried into [tapRgb] as [SkinRegionExtractor]'s `flipX` arg.
-     *  The channel ships MIRRORED landmarks (what Layer 2/5 consume),
-     *  but the pixel buffer is un-mirrored sensor-raw; the extractor
-     *  must un-flip the centroid x's for pixel ROIs to land on the
-     *  correct side of the bitmap. See kdoc on [tapRgb]. */
+    /** Retained for session configuration and the public mirror flag.
+     *  Previously carried into [tapRgb] as `flipX` back when
+     *  [latestLandmarks] stored mirrored landmarks; the taps now use
+     *  sensor-raw landmarks so no un-flipping is needed and this flag
+     *  is no longer a per-frame knob. */
     private val mirrorForFrontCamera: Boolean,
     /** Optional Layer-4 face-crop tap. When non-null, [analyze] extracts
      *  an 80×80 grayscale face crop at [FACE_CROP_INTERVAL_MS] cadence
@@ -74,10 +83,42 @@ class MediaPipeLandmarkStream private constructor(
     /** Shared with the result listener for the pipeline-framerate log.
      *  See `recordAnalyzeTimings`. */
     private val noFaceFrames: java.util.concurrent.atomic.AtomicLong,
+    /** Shared with the result listener for the landmark rotation.
+     *  [analyze] writes `image.imageInfo.rotationDegrees` every frame;
+     *  the listener reads it when converting MediaPipe output to our
+     *  [LandmarkFrame]. MediaPipe accepts the same value via
+     *  [ImageProcessingOptions.setRotationDegrees] to detect faces on a
+     *  sideways sensor frame, but returns landmarks in the pre-rotation
+     *  coordinate space — so Gaze (x-axis) and Nod (y-axis) silently
+     *  fire on the wrong axis unless we rotate the landmarks ourselves.
+     *  -1 means "no frame processed yet"; the listener treats it as 0
+     *  (identity). In practice CameraX rotation is session-stable, so
+     *  the AtomicInteger is written once and read many times. */
+    private val cameraRotation: AtomicInteger,
 ) : LandmarkStream, ImageAnalysis.Analyzer {
 
     private val gate = ClosableGate()
     private val timestamps = TimestampMonotonizer()
+
+    /** One-shot diagnostic: on the first analyze() entry, log the
+     *  rotation metadata + bitmap dimensions CameraX hands us. If the
+     *  survey log showed the face rotated 90° but this log shows
+     *  rotationDegrees=0, the ImageAnalysis use case was bound without
+     *  a target-rotation hint and MediaPipe is getting sensor-raw
+     *  landscape frames. Fires at most once per stream lifetime. */
+    private val rotationLogged = AtomicBoolean(false)
+
+    /** One-shot latches for tapRgb short-circuit paths. Debugging on-
+     *  device L3 regressions where the sample buffer stays at 0 despite
+     *  the ingest gate being open: the pipeline summary's `taps=0ms`
+     *  avg tells us tapRgb exits BEFORE getPixels but not WHICH guard
+     *  fires. These latches log the first miss per stream so one
+     *  session reveals the culprit. */
+    private val tapRgbNoSinkLogged = AtomicBoolean(false)
+    private val tapRgbNoLandmarksLogged = AtomicBoolean(false)
+    private val tapRgbDegenerateBitmapLogged = AtomicBoolean(false)
+    private val tapRgbNoRgbLogged = AtomicBoolean(false)
+    private val tapRgbFirstPushLogged = AtomicBoolean(false)
 
     /** Reusable buffer for Bitmap.getPixels() — reallocated only if the
      *  camera stream's resolution changes. The ARGB_8888 contract packs
@@ -126,15 +167,29 @@ class MediaPipeLandmarkStream private constructor(
                 val toBitmapStart = System.nanoTime()
                 val bitmap = image.toBitmap()
                 val toBitmapEnd = System.nanoTime()
+                val rot = image.imageInfo.rotationDegrees
+                // Published for the result listener's post-inference
+                // rotation of landmarks into upright frame. MediaPipe's
+                // own rotation hint (below) rotates only for inference,
+                // leaving output coordinates in the pre-rotation frame.
+                cameraRotation.set(rot)
+                if (rotationLogged.compareAndSet(false, true)) {
+                    Log.d(TAG, "rotation survey: rotationDegrees=$rot " +
+                        "imageProxy=${image.width}x${image.height} bitmap=${bitmap.width}x${bitmap.height}")
+                }
                 tapRgb(bitmap, tsMs)
                 tapFaceCrop(bitmap, tsMs)
                 val tapsEnd = System.nanoTime()
                 val mpImage = BitmapImageBuilder(bitmap).build()
                 // Rotation is handed to MediaPipe as metadata so we avoid a
-                // bitmap copy; the horizontal mirror is applied downstream
-                // on the landmark coordinates themselves (see toLandmarkFrame).
+                // bitmap copy. MediaPipe uses this hint internally to detect
+                // a sideways face correctly, but returns normalized landmarks
+                // in the pre-rotation (sensor-raw) coordinate space — see
+                // [faceLandmarksFromXYZ] for the compensating transform.
+                // The horizontal mirror is applied downstream on the landmark
+                // coordinates themselves inside the result listener.
                 val ipo = ImageProcessingOptions.builder()
-                    .setRotationDegrees(image.imageInfo.rotationDegrees)
+                    .setRotationDegrees(rot)
                     .build()
                 landmarker.detectAsync(mpImage, ipo, tsMs)
                 val inferEnd = System.nanoTime()
@@ -169,22 +224,37 @@ class MediaPipeLandmarkStream private constructor(
      * null (face off-frame, zero face width, etc.). Short-circuits
      * before `getPixels` to avoid the bitmap copy when there's no sink.
      *
-     * **Mirror handling**: the horizontal flip we apply to landmarks
-     * (`x → 1 - x`, see `faceLandmarksFromXYZ`) means the stored
-     * landmark x-coords are in the already-mirrored frame of reference.
-     * The pixel buffer is NOT mirrored — we read directly from the raw
-     * sensor stream. We flip the landmark x's back here before
-     * computing pixel ROIs so the ROI lands on the correct side of the
-     * sensor-raw bitmap. Doing the un-flip at this one site keeps the
-     * ratio-based Layer-2 detectors insulated from the physical
-     * orientation of the bitmap.
+     * **Coordinate space**: [latestLandmarks] holds **sensor-raw**
+     * (un-rotated, un-mirrored) landmarks — matching the bitmap's pixel
+     * grid directly. This keeps the extractor orientation-blind: it
+     * doesn't need to know what rotation/mirror is downstream in detector
+     * space, it just maps normalized coords to pixel indices 1:1. The
+     * transformed (upright + mirrored) landmarks the detectors consume
+     * ship separately via the result channel.
      */
     private fun tapRgb(bitmap: android.graphics.Bitmap, tsMs: Long) {
-        val sink = rgbSink ?: return
-        val landmarks = latestLandmarks.get() ?: return
+        val sink = rgbSink
+        if (sink == null) {
+            if (tapRgbNoSinkLogged.compareAndSet(false, true)) {
+                Log.d(TAG, "tapRgb short-circuit: rgbSink is null (first miss)")
+            }
+            return
+        }
+        val landmarks = latestLandmarks.get()
+        if (landmarks == null) {
+            if (tapRgbNoLandmarksLogged.compareAndSet(false, true)) {
+                Log.d(TAG, "tapRgb short-circuit: latestLandmarks null — MediaPipe hasn't published a face yet (first miss)")
+            }
+            return
+        }
         val w = bitmap.width
         val h = bitmap.height
-        if (w <= 0 || h <= 0) return
+        if (w <= 0 || h <= 0) {
+            if (tapRgbDegenerateBitmapLogged.compareAndSet(false, true)) {
+                Log.d(TAG, "tapRgb short-circuit: degenerate bitmap ${w}x${h} (first miss)")
+            }
+            return
+        }
         val need = w * h
         // Reallocate when (a) no buffer yet, (b) too small for the
         // current frame, OR (c) the current buffer is more than 2× the
@@ -204,8 +274,17 @@ class MediaPipeLandmarkStream private constructor(
             width = w,
             height = h,
             landmarks = landmarks,
-            flipX = mirrorForFrontCamera,
-        ) ?: return
+            flipX = false,
+        )
+        if (rgb == null) {
+            if (tapRgbNoRgbLogged.compareAndSet(false, true)) {
+                Log.d(TAG, "tapRgb short-circuit: SkinRegionExtractor.meanSkinRgb returned null — face_width ≤ 0 or all ROIs clipped out (first miss)")
+            }
+            return
+        }
+        if (tapRgbFirstPushLogged.compareAndSet(false, true)) {
+            Log.d(TAG, "tapRgb first push: R=%.1f G=%.1f B=%.1f tsMs=%d".format(rgb[0], rgb[1], rgb[2], tsMs))
+        }
         sink.onSample(RGBSample(
             red = rgb[0],
             green = rgb[1],
@@ -230,9 +309,10 @@ class MediaPipeLandmarkStream private constructor(
      * extra copy fires ~once per 30 analyzed frames; the fused cost is
      * dwarfed by MediaPipe's own per-frame mesh inference.
      *
-     * **Mirror handling**: same convention as [tapRgb] — landmarks are
-     * stored mirrored, bitmap is sensor-raw, [FaceCropExtractor] un-flips
-     * x in landmark space before computing the pixel bbox.
+     * **Coordinate space**: same convention as [tapRgb] — landmarks are
+     * sensor-raw (un-rotated, un-mirrored) and the bitmap is sensor-raw,
+     * so [FaceCropExtractor] maps normalized coords to pixel indices
+     * without any un-rotation / un-mirror pass.
      */
     private fun tapFaceCrop(bitmap: android.graphics.Bitmap, tsMs: Long) {
         val sink = faceCropSink ?: return
@@ -254,12 +334,21 @@ class MediaPipeLandmarkStream private constructor(
             width = w,
             height = h,
             landmarks = landmarks,
-            flipX = mirrorForFrontCamera,
+            flipX = false,
         ) ?: return
+        // Rotate the 80×80 crop into upright orientation. The crop came
+        // from the sensor-raw bitmap, so on a portrait phone (sensor
+        // rotation 270°) the face lies on its side inside the buffer —
+        // LBP was trained on upright MSU-MFSD faces and a sideways crop
+        // collapses the Dense score. Cheaper to rotate 6400 floats here
+        // than to rotate the whole source bitmap.
+        val rot = cameraRotation.get().let { if (it < 0) 0 else it }
+        val upright = FaceCropExtractor.rotateGrayCrop(gray, FaceCropExtractor.OUT_SIZE, rot)
+            ?: return
         // Set *after* a successful extraction so a transient face-lost
         // frame doesn't reset the clock and skip the next good frame.
         lastFaceCropMs = tsMs
-        sink.onFrame(gray, FaceCropExtractor.OUT_SIZE)
+        sink.onFrame(upright, FaceCropExtractor.OUT_SIZE)
     }
 
     // Framerate triage: emit a one-liner every ~2s with (a) analyze() entry
@@ -416,6 +505,16 @@ class MediaPipeLandmarkStream private constructor(
                 onBufferOverflow = BufferOverflow.DROP_OLDEST,
             )
             val dropLogged = AtomicBoolean(false)
+            // One-shot diagnostic: dump a dozen named landmark indices
+            // (raw + mirrored) on the first successful face detection.
+            // Added after a production session showed landmarks 234/454
+            // clustering within 0.006 of each other, collapsing Gaze's
+            // face_width normalizer and false-firing LOOK_LEFT with no
+            // user motion. The survey tells us which indices correspond
+            // to which physical face features in the specific 478-point
+            // model we ship — if 234/454 are not actually at the face
+            // widest points, Gaze needs to switch to a different pair.
+            val surveyLogged = AtomicBoolean(false)
             val latestLandmarks = AtomicReference<FaceLandmarks?>(null)
             // Diagnostic counters — every face transition and a periodic
             // summary are logged at Log.d(TAG) so a developer running
@@ -429,6 +528,12 @@ class MediaPipeLandmarkStream private constructor(
             val faceFrames = java.util.concurrent.atomic.AtomicLong(0)
             val noFaceFrames = java.util.concurrent.atomic.AtomicLong(0)
             val hadFaceLast = AtomicBoolean(false)
+            // Written by analyze() each frame, read by the result listener
+            // when converting the current result's landmarks into upright
+            // frame. -1 sentinel = "no frame yet"; listener treats as 0
+            // (identity) so an early callback before any analyze() can't
+            // null-pointer or mis-rotate.
+            val cameraRotation = AtomicInteger(-1)
             // Capture-before-use: setResultListener fires on MediaPipe's
             // own thread, so we can't close over `this` from the Builder
             // chain — we route the result through the channel instead,
@@ -455,12 +560,50 @@ class MediaPipeLandmarkStream private constructor(
                             Log.d(TAG, "face LOST ($detail; frames with face=${faceFrames.get()}, without=${noFaceFrames.get()})")
                         }
                     }
-                    val frame = toLandmarkFrame(result, mirrorForFrontCamera)
+                    val rot = cameraRotation.get().let { if (it < 0) 0 else it }
+                    // Extract raw (x, y, z) once; use it to build both the
+                    // sensor-raw landmarks for pixel taps (L3 skin ROIs,
+                    // L4 face crop) and the upright + mirrored landmarks
+                    // for the detectors. Landmarks that go to the pixel
+                    // taps MUST stay in the bitmap's coordinate frame —
+                    // the extractors do a 1:1 normalized-to-pixel map and
+                    // can't un-rotate. The detectors want display-space
+                    // (upright, mirrored) coords so Gaze's x-axis and
+                    // Nod's y-axis match the user's actual motion.
+                    if (!gotFace) return@setResultListener
+                    val first = rawFaces.first()
+                    val xyz = ArrayList<Triple<Float, Float, Float>>(first.size)
+                    for (p in first) xyz.add(Triple(p.x(), p.y(), p.z()))
+                    val rawLandmarks = faceLandmarksFromXYZ(xyz, mirror = false, rotationDegrees = 0)
                         ?: return@setResultListener
-                    // Publish BEFORE channel send so an analyze() racing
-                    // on another thread sees landmarks no older than this
-                    // frame — the staleness bound stays at 1 frame.
-                    latestLandmarks.set(frame.landmarks)
+                    val transformed = faceLandmarksFromXYZ(xyz, mirrorForFrontCamera, rot)
+                        ?: return@setResultListener
+                    val frame = LandmarkFrame(transformed, result.timestampMs() / 1000.0)
+                    // Publish sensor-raw landmarks BEFORE channel send so
+                    // an analyze() racing on another thread sees landmarks
+                    // no older than this frame — the staleness bound stays
+                    // at 1 frame.
+                    latestLandmarks.set(rawLandmarks)
+                    // See `surveyLogged` kdoc. Fires at most once per
+                    // stream lifetime; two D-lines (raw + mirrored) so
+                    // we can distinguish "the model places the index
+                    // where we didn't expect" from "our mirror pass
+                    // flipped the wrong axis".
+                    if (surveyLogged.compareAndSet(false, true)) {
+                        val raw = rawFaces.firstOrNull()
+                        val lm = frame.landmarks
+                        val indices = intArrayOf(1, 10, 33, 61, 127, 133, 152, 234, 263, 291, 356, 454, 468, 473)
+                        if (raw != null) {
+                            val rawStr = indices.joinToString(" ") { i ->
+                                "$i=(%.3f,%.3f)".format(raw[i].x(), raw[i].y())
+                            }
+                            Log.d(TAG, "landmark survey raw: $rawStr")
+                        }
+                        val mirStr = indices.joinToString(" ") { i ->
+                            "$i=(%.3f,%.3f)".format(lm[i].x, lm[i].y)
+                        }
+                        Log.d(TAG, "landmark survey mirror=$mirrorForFrontCamera: $mirStr")
+                    }
                     val sendResult = channel.trySend(frame)
                     // trySend can fail if the channel is closed (shutting
                     // down) or — with DROP_OLDEST — never for buffer-full,
@@ -500,31 +643,9 @@ class MediaPipeLandmarkStream private constructor(
                 faceCropSink = faceCropSink,
                 faceFrames = faceFrames,
                 noFaceFrames = noFaceFrames,
+                cameraRotation = cameraRotation,
             )
         }
 
-        /**
-         * Conversion from MediaPipe output to our [LandmarkFrame]. Takes
-         * the first detected face; returns null when no face was
-         * detected or the point count doesn't match our 478-point model
-         * (e.g., someone wires in a different task file). Null → the
-         * runner just skips the frame.
-         *
-         * The MediaPipe-free unit-testable half of this conversion lives
-         * in [faceLandmarksFromXYZ] (MediaPipeLandmarkConversion.kt) —
-         * JVM unit tests can't load NormalizedLandmark because tasks-
-         * vision ships native .so files that aren't on the test classpath.
-         */
-        internal fun toLandmarkFrame(
-            result: FaceLandmarkerResult,
-            mirror: Boolean,
-        ): LandmarkFrame? {
-            val first = result.faceLandmarks().firstOrNull() ?: return null
-            if (first.size != FaceLandmarks.EXPECTED_COUNT) return null
-            val xyz = ArrayList<Triple<Float, Float, Float>>(first.size)
-            for (p in first) xyz.add(Triple(p.x(), p.y(), p.z()))
-            val landmarks = faceLandmarksFromXYZ(xyz, mirror) ?: return null
-            return LandmarkFrame(landmarks, result.timestampMs() / 1000.0)
-        }
     }
 }

@@ -19,22 +19,52 @@ from scipy.signal import butter, filtfilt
 LOW_FREQ_HZ = 0.7
 HIGH_FREQ_HZ = 3.0
 
-# Spec §1397 — valid-user bpm window.
-BPM_IN_RANGE_LO = 50.0
+# Spec §1397 — valid-user bpm window. 45 is the lowered floor: the AHA's
+# healthy-adult resting-HR range is 40-100 BPM; on-device 2026-12-03 live
+# sessions showed a genuine subject pulse at 48-50 BPM repeatedly
+# (3 independent 12-20s captures, SNR 9-10 dB), which the prior 50-BPM
+# floor rejected as "out of physio range" and zeroed. 45 keeps one FFT
+# bin of margin below typical readings while still rejecting
+# pathologically slow peaks. The FFT in-band mask (LOW_FREQ_HZ = 0.7 Hz
+# = 42 BPM) remains the hard floor; 45 sits inside it. Kept in lockstep
+# with Layer3RPPG.BPM_IN_RANGE_LO.
+BPM_IN_RANGE_LO = 45.0
 BPM_IN_RANGE_HI = 110.0
 
 # Spec §1396 + §1403-1404. Low light raises the camera noise floor, so
-# we both relax the detection threshold and scale down the confidence.
+# we relax the detection threshold.
+#
+# LOW_LIGHT_CONFIDENCE_SCALE was 0.7 pre-2026-12-03: an extra
+# multiplicative damp on top of the threshold relaxation. On-device
+# evidence (live subject SNR 8.79 dB in low-light, 6.79 dB above the
+# relaxed 2.0 threshold) showed this double-penalised honest users —
+# conf stuck at 0.475, dragging the weighted sum to 0.70 (inconclusive).
+# The threshold relaxation alone is the right amount of conservatism.
+# Kept as a const so the lever stays visible. Mirror of
+# Layer3RPPG.LOW_LIGHT_CONFIDENCE_SCALE.
 SNR_THRESHOLD_DB_NORMAL = 3.0
 SNR_THRESHOLD_DB_LOW_LIGHT = 2.0
-LOW_LIGHT_CONFIDENCE_SCALE = 0.7
+LOW_LIGHT_CONFIDENCE_SCALE = 1.0
 
 # Spec §1360 / §1403 — minimum capture window.
-MIN_SAMPLES_NORMAL = 300
+# Deviation from Spec: 360 (12s) instead of 300 (10s) for normal light.
+# At 300 samples the FFT bin width is fs/N = 6 BPM, so a live user whose
+# true HR sits just above the 50-BPM band floor can bin-leak to the
+# 48-BPM bin and the `bpm_in_range` gate zeroes confidence — observed
+# on-device as 41.8 / 47.7 BPM peaks on healthy subjects. 360 samples
+# drops the bin width to 5 BPM and places a bin exactly at 50 BPM,
+# closing the leakage. +2s latency vs the spec minimum; low-light path
+# unchanged. Kept in lockstep with Layer3RPPG.MIN_SAMPLES_NORMAL.
+MIN_SAMPLES_NORMAL = 360
 MIN_SAMPLES_LOW_LIGHT = 600
 
-# Spec §1398 — 10 dB above the detection threshold maps to confidence=1.0.
-CONFIDENCE_RAMP_DB = 10.0
+# Spec §1398 — 7 dB above the detection threshold maps to confidence=1.0.
+# Was 10 pre-2026-12-03; honest subjects routinely clear the normal
+# threshold by 5-7 dB on-device, so a 10 dB ramp capped live-user conf
+# at 0.5-0.7 and left the weighted sum stuck below pass. 7 dB headroom
+# still gives a well-defined "excellent signal" anchor. Mirror of
+# Layer3RPPG.CONFIDENCE_RAMP_DB.
+CONFIDENCE_RAMP_DB = 7.0
 
 
 def bandpass_filter(signal: Sequence[float], low: float, high: float, fs: float) -> np.ndarray:
@@ -155,10 +185,22 @@ def pos_rppg(rgb_signal, fs: float = 30.0, low_light: bool = False):
     # produce +Inf and silently pass.
     snr_db = 10.0 * math.log10(peak_power / max(mean_power, 1e-10))
     threshold = SNR_THRESHOLD_DB_LOW_LIGHT if low_light else SNR_THRESHOLD_DB_NORMAL
+    bpm_in_range = BPM_IN_RANGE_LO <= bpm <= BPM_IN_RANGE_HI
+    # Zero confidence when the peak isn't a physiologically plausible
+    # heart rate. A hand-held photo swayed well below 0.75 Hz (<45 BPM)
+    # or above 110 BPM can clear the SNR threshold yet the signal is
+    # motion, not cardiac. Without this gate the orchestrator's single
+    # L3 slot (confidence only; pulse_detected/bpm_in_range aren't in
+    # LayerScores) would silently count that sway as a live-pulse vote.
+    # Sways INSIDE [45, 110] remain a risk the SNR threshold + L4
+    # texture + L5 behavioral layers are responsible for catching. The
+    # paired test `test_out_of_physio_range_pulse_flagged` locks the
+    # gate in.
+    confidence = confidence_for_snr(snr_db, low_light) if bpm_in_range else 0.0
     return {
         "bpm": bpm,
         "pulse_detected": snr_db > threshold,
-        "bpm_in_range": BPM_IN_RANGE_LO <= bpm <= BPM_IN_RANGE_HI,
-        "confidence": confidence_for_snr(snr_db, low_light),
+        "bpm_in_range": bpm_in_range,
+        "confidence": confidence,
         "snr_db": snr_db,
     }

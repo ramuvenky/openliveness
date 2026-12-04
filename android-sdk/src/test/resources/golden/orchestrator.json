@@ -22,6 +22,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -52,6 +53,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -82,6 +84,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -112,6 +115,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -142,6 +146,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -172,6 +177,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -202,6 +208,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -232,6 +239,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.8,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.85,
@@ -262,6 +270,7 @@
         "layer_scores": {
           "layer2_challenge_completed": false,
           "layer2_challenge_score": 0.0,
+          "layer3_pulse_detected": true,
           "layer3_rppg_confidence": 0.9,
           "layer4_fourier_score": 0.9,
           "layer4_lbp_score": 0.9,
@@ -272,7 +281,7 @@
     },
     {
       "expected": {
-        "assurance_level": "IAL2",
+        "assurance_level": "software_only",
         "decision": "pass",
         "weighted_score": 0.8611111111111112,
         "weights_applied": {
@@ -292,6 +301,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": false,
           "layer3_rppg_confidence": 0.0,
           "layer4_fourier_score": 0.5,
           "layer4_lbp_score": 0.5,
@@ -302,7 +312,7 @@
     },
     {
       "expected": {
-        "assurance_level": "IAL2",
+        "assurance_level": "software_only",
         "decision": "pass",
         "weighted_score": 0.8214285714285713,
         "weights_applied": {
@@ -322,6 +332,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": false,
           "layer3_rppg_confidence": 0.0,
           "layer4_fourier_score": 0.5,
           "layer4_lbp_score": 0.5,
@@ -332,7 +343,7 @@
     },
     {
       "expected": {
-        "assurance_level": "IAL2",
+        "assurance_level": "software_only",
         "decision": "pass",
         "weighted_score": 0.888888888888889,
         "weights_applied": {
@@ -352,6 +363,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": false,
           "layer3_rppg_confidence": 0.0,
           "layer4_fourier_score": 0.5,
           "layer4_lbp_score": 0.5,
@@ -362,7 +374,7 @@
     },
     {
       "expected": {
-        "assurance_level": "IAL2",
+        "assurance_level": "software_only",
         "decision": "pass",
         "weighted_score": 0.846153846153846,
         "weights_applied": {
@@ -382,6 +394,7 @@
         "layer_scores": {
           "layer2_challenge_completed": true,
           "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": false,
           "layer3_rppg_confidence": 0.0,
           "layer4_fourier_score": 0.5,
           "layer4_lbp_score": 0.5,
@@ -389,6 +402,37 @@
         }
       },
       "name": "l3_abstention,ll=True,motion=True"
+    },
+    {
+      "expected": {
+        "assurance_level": "IAL2",
+        "decision": "pass",
+        "weighted_score": 0.765,
+        "weights_applied": {
+          "layer2": 0.5,
+          "layer3": 0.1,
+          "layer4_fourier": 0.0,
+          "layer4_lbp": 0.1,
+          "layer5": 0.3
+        }
+      },
+      "inputs": {
+        "ambient_conditions": {
+          "low_light_detected": true,
+          "motion_detected": false
+        },
+        "hardware_attestation_verified": true,
+        "layer_scores": {
+          "layer2_challenge_completed": true,
+          "layer2_challenge_score": 0.9,
+          "layer3_pulse_detected": true,
+          "layer3_rppg_confidence": 0.0,
+          "layer4_fourier_score": 0.155,
+          "layer4_lbp_score": 0.15,
+          "layer5_behavioral_score": 1.0
+        }
+      },
+      "name": "photo_attack_2026_12_03_a_narrowing_known_gap"
     }
   ]
 }

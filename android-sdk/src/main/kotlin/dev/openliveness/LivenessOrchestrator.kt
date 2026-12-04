@@ -121,16 +121,23 @@ class LivenessOrchestrator {
          * regression that pinned live users below 0.60 after Phase 4
          * wired real detectors into the sample app.
          *
-         * Keyed on confidence alone so the Python mirror (whose
-         * `LayerScores` doesn't carry the pulse/bpmInRange booleans —
-         * the attestation JSON doesn't include them either) can apply
-         * the exact same test without an extended schema. CDLSession
-         * zeros the booleans in lockstep with confidence when compute()
-         * returns null, so dropping the boolean co-check loses no
-         * information on the honest path.
+         * Narrowed 2026-12-03 to also require `!pulseDetected`: when
+         * task #330's BPM-in-range gate zeros confidence on a photo
+         * sway (pulseDetected=true, bpmInRange=false → confidence forced
+         * to 0), that's a POSITIVE spoof vote, not an abstention.
+         * Treating it as abstention renormalized L3's weight out and
+         * let a held-photo attack pass at weighted=0.836 on 2026-12-03.
+         * Now: `confidence < EPS && !pulseDetected` → true abstention
+         * (renormalize away); `confidence < EPS && pulseDetected` →
+         * 0-vote (stays in sum at base weight 0.10, drags it down).
+         *
+         * Python's LayerScores now also carries layer3_pulse_detected
+         * for parity. CDLSession already publishes pulseDetected in
+         * lockstep with confidence, so no SDK-caller changes needed.
          */
         fun isLayer3Abstaining(scores: LayerScores): Boolean {
-            return scores.layer3RppgConfidence < LAYER3_ABSTAIN_EPS
+            return scores.layer3RppgConfidence < LAYER3_ABSTAIN_EPS &&
+                !scores.layer3PulseDetected
         }
 
         /**
@@ -189,12 +196,26 @@ class LivenessOrchestrator {
             else -> "fail"
         }
 
-        // Spec §1673-1681: IAL2 only when hardware attestation verified
-        // AND the decision is "pass". Anything else — including a pass
-        // without hw attestation — downgrades to software_only. We do
-        // not emit "IAL1"; the schema accepts it for forward compat but
-        // the v1.0 orchestrator never produces it.
-        val assurance = if (hardwareAttestationVerified && decision == "pass") "IAL2" else "software_only"
+        // Spec §1673-1681 + v0.2.1 screen-attack hardening: IAL2 requires
+        // (1) hardware attestation verified, (2) decision == "pass", AND
+        // (3) Layer 3 (POS-rPPG) actually voted — i.e. the pulse signal
+        // was real, not silently absent. Pre-hardening, a screen-replay
+        // attack (attacker's phone showing a live camera feed held up to
+        // the SDK) would defeat L2/L4/L5 but could never produce a pulse;
+        // Layer 3's compute() returned null → confidence=0 → isLayer3Abstaining
+        // kicked in → L3's weight was renormalized out of the sum →
+        // decision=pass → IAL2. Requiring an L3 vote closes that silently-
+        // -removed-defense path: a screen-replay can still earn
+        // software_only, but not bank-grade assurance. Legitimate L3
+        // abstentions (very dark skin + low light, cold hands damping
+        // pulse, obese users with high adipose) also drop to software_only
+        // — the right tradeoff for IAL2. "IAL1" is reserved in the schema
+        // but never produced by v1.0 orchestrator.
+        val assurance = if (
+            hardwareAttestationVerified &&
+            decision == "pass" &&
+            !isLayer3Abstaining(layerScores)
+        ) "IAL2" else "software_only"
 
         return LivenessResult(
             decision = decision,

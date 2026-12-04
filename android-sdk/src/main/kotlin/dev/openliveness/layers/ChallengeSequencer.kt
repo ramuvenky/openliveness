@@ -100,6 +100,71 @@ class ChallengeSequencer private constructor(val sequence: List<Challenge>) {
         const val TOTAL_TIMEOUT_SECONDS: Double = 8.0
 
         /**
+         * Frames dropped at the sequencer level at the start of the run
+         * before any detector fire is honored. Frames are still fed to
+         * the active detector so its internal calibration (Blink/Smile
+         * median baseline, Gaze neutral offset, Nod buffer) progresses in
+         * parallel — the gate only suppresses the *fire* result.
+         *
+         * Why both this AND per-detector calibration: every detector has
+         * its own 10-frame internal warmup today, so this is a no-op on
+         * the honest path. The gate exists as defense-in-depth against
+         * a future gesture detector added without internal calibration,
+         * or an on-device regression that shortens one — the first-step-
+         * -accepts-without-motion failure that drove this change was
+         * specifically GazeDetector and NodDetector lacking internal
+         * warmup, which this gate would have caught even before the per-
+         * -detector fix. 10 frames ≈ 333 ms at 30fps.
+         *
+         * Only applies to the FIRST N frames of the whole sequence, not
+         * per-step. By the time step 2 starts, the user has been looking
+         * at the camera for a few seconds, the camera auto-exposure has
+         * settled, and face tracking is stable; the per-step fresh
+         * detector handles its own warmup from there.
+         */
+        const val WARMUP_FRAMES: Int = 10
+
+        /**
+         * Frames discarded at the sequencer level AFTER a step fires and
+         * BEFORE the next detector receives any frames. The next detector
+         * is held fully offline (not fed, no calibration advance) for this
+         * window so its calibration samples aren't poisoned by the user's
+         * return-to-neutral motion from the prior step.
+         *
+         * Why both this AND per-detector QUARANTINE_FRAMES=3: the 3-frame
+         * per-detector gate (~100 ms at 30fps) was sized for immediate
+         * MediaPipe post-face-DETECTED landmark instability. The post-
+         * step return motion is a different beast — a user finishing a
+         * right-gaze and returning center takes ~400–600 ms, during which
+         * [GazeDetector.neutralOffset] samples drift from the actual gaze
+         * endpoint back toward the true neutral. Production log excerpt
+         * from liveness-session.log (LOOK_RIGHT → LOOK_LEFT transition,
+         * 2025-11-24 13:55:52):
+         *
+         *   FIRED RIGHT: delta=+0.370 (neutral=+0.066)
+         *   calibrating LEFT: offset=+0.802 (sample 1/10)
+         *   calibrating LEFT: offset=+1.618 (sample 6/10)
+         *   calibrating LEFT: offset=+1.797 (sample 9/10)
+         *   calibrated  LEFT: neutral=+1.086    ← bogus, true neutral ≈ +0.07
+         *   FIRED       LEFT: delta=-0.336 at offset=+0.750
+         *
+         * The +0.75 is just the user's face returning toward true center;
+         * relative to the poisoned +1.086 baseline it reads as a left gaze.
+         *
+         * 15 frames ≈ 500 ms at 30 fps — comfortably covers the return
+         * motion. Cost against the 8 s total-timeout budget: 2 inter-step
+         * gaps × 500 ms = 1.0 s added for a 3-step sequence; still fits
+         * inside the (5,8] time-score bucket for a user who paces each
+         * step at ~1.5 s. Does NOT reset [framesSeenTotal], so a sequence
+         * whose quarantine lands during the first-step [WARMUP_FRAMES]
+         * window stays gated by the stricter of the two.
+         *
+         * Only applies BETWEEN steps, not after the terminal fire (there
+         * is no "next detector" to protect in that case).
+         */
+        const val INTER_STEP_QUARANTINE_FRAMES: Int = 15
+
+        /**
          * Build from the wire payload the relay sent. Each string must
          * map to a Challenge; unknown strings throw rather than silently
          * skipping the step (a skipped step is a false pass).
@@ -144,8 +209,28 @@ class ChallengeSequencer private constructor(val sequence: List<Challenge>) {
     private val detectors: List<GestureDetector> = sequence.map { makeDetector(it) }
     private var currentIndex = 0
     private var startTime: Double? = null
+    /**
+     * Timestamp at which the first step's detector first reported
+     * [GestureDetector.isCalibrated]. Used as the origin for the score-
+     * bucket elapsed, so [timeScore] reflects user response time rather
+     * than SDK warmup overhead (per-step 3-frame quarantine + 10-frame
+     * calibration ≈ 400 ms the user can't influence). The hard timeout
+     * continues to use wall-clock [startTime] so a hung calibration
+     * (e.g. face never tracked) still fails after 8 s.
+     */
+    private var scoringStartTime: Double? = null
     private var finishedResult: ChallengeResult? = null
     private val firedSteps: MutableList<Challenge> = mutableListOf()
+    private var framesSeenTotal: Int = 0
+    /**
+     * Frames remaining in the post-fire inter-step quarantine. Set to
+     * [INTER_STEP_QUARANTINE_FRAMES] the frame a step fires (and more
+     * steps remain); decremented once per update until zero, during
+     * which the next detector receives no frames. See
+     * [INTER_STEP_QUARANTINE_FRAMES] kdoc for the Gaze/Smile baseline-
+     * poisoning path this blocks.
+     */
+    private var interStepQuarantineRemaining: Int = 0
 
     /**
      * Fresh detector per step so repeating a gesture in a sequence
@@ -153,8 +238,15 @@ class ChallengeSequencer private constructor(val sequence: List<Challenge>) {
      */
     private fun makeDetector(c: Challenge): GestureDetector = when (c) {
         Challenge.BLINK      -> BlinkDetector()
-        Challenge.LOOK_LEFT  -> GazeDetector(GazeDirection.LEFT)
-        Challenge.LOOK_RIGHT -> GazeDetector(GazeDirection.RIGHT)
+        // LOOK_LEFT / LOOK_RIGHT: iris-relative prototype in place of the
+        // nose-vs-face-width GazeDetector. See IrisGazeDetector kdoc —
+        // photo-resistant because whole-head yaw (what MediaPipe
+        // synthesizes for a rotated printed photo) doesn't shift iris
+        // position within the eye socket. A/B comparison for on-device
+        // photo defense; revert these two lines to GazeDetector(...) if
+        // honest-user pass rate drops.
+        Challenge.LOOK_LEFT  -> IrisGazeDetector(GazeDirection.LEFT)
+        Challenge.LOOK_RIGHT -> IrisGazeDetector(GazeDirection.RIGHT)
         Challenge.SMILE      -> SmileDetector()
         Challenge.NOD        -> NodDetector()
     }
@@ -204,7 +296,34 @@ class ChallengeSequencer private constructor(val sequence: List<Challenge>) {
             return ChallengeEvent.Finished(r)
         }
 
+        // Inter-step quarantine: after a step fires we hold the NEXT
+        // detector offline for a short window so its calibration samples
+        // aren't polluted by the user's return-to-neutral motion. The
+        // detector is not fed at all (no sample, no gate progress). We
+        // still advance [framesSeenTotal] so the first-step warmup
+        // bookkeeping stays coherent if the two windows overlap.
+        if (interStepQuarantineRemaining > 0) {
+            interStepQuarantineRemaining--
+            framesSeenTotal++
+            return null
+        }
         val fired = detectors[currentIndex].update(landmarks, timestamp)
+        framesSeenTotal++
+        // Start the scoring clock the frame the FIRST step's detector
+        // finishes its internal warmup. Later steps have their own
+        // calibration overhead, but by then the user has been actively
+        // responding — their total user-time naturally subsumes the
+        // between-step warmups. Only the very first step's warmup is
+        // "dead time" the user can't influence, so only that one is
+        // excluded. See [scoringStartTime] kdoc.
+        if (scoringStartTime == null && detectors[0].isCalibrated) {
+            scoringStartTime = timestamp
+        }
+        // Sequence-start warmup: feed the detector so its internal
+        // calibration proceeds, but suppress any fire result for the
+        // first [WARMUP_FRAMES] of the run. See WARMUP_FRAMES kdoc for
+        // the defense-in-depth rationale — honest path is unaffected.
+        if (framesSeenTotal <= WARMUP_FRAMES) return null
         if (!fired) return null
 
         val completedStep = sequence[currentIndex]
@@ -213,9 +332,19 @@ class ChallengeSequencer private constructor(val sequence: List<Challenge>) {
         currentIndex++
 
         if (currentIndex >= sequence.size) {
+            // Score bucket uses the scoring clock (origin = first-step
+            // calibration complete). Fallback to wall-clock elapsed only
+            // in the pathological case where a fire somehow happens
+            // before isCalibrated flips — detectors won't do that today
+            // (fire requires calibration done), but the fallback keeps
+            // behavior sane if a future detector gets added without the
+            // same invariant.
+            val scoringElapsed = scoringStartTime?.let {
+                kotlin.math.max(0.0, timestamp - it)
+            } ?: elapsed
             val r = ChallengeResult(
                 completed = true,
-                score = timeScore(elapsed),
+                score = timeScore(scoringElapsed),
                 elapsedSeconds = elapsed,
                 stepsCompleted = sequence.size,
                 totalSteps = sequence.size,
@@ -224,6 +353,10 @@ class ChallengeSequencer private constructor(val sequence: List<Challenge>) {
             finishedResult = r
             return ChallengeEvent.Finished(r)
         }
+        // Arm the inter-step quarantine for the next detector. Only non-
+        // terminal fires take this branch (terminal fires return above),
+        // so there's always a next detector to protect here.
+        interStepQuarantineRemaining = INTER_STEP_QUARANTINE_FRAMES
         return ChallengeEvent.StepCompleted(completedStep, completedIndex)
     }
 }

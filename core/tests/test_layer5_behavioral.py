@@ -2,23 +2,14 @@
 
 from __future__ import annotations
 
-import numpy as np
-import pytest
-
 from core.algorithms.layer5_behavioral import (
-    DISPLACEMENT_BORDERLINE_UPPER,
     DISPLACEMENT_NATURAL_UPPER,
     DISPLACEMENT_SUSPICIOUS_UPPER,
-    LIVE_VARIANCE_UPPER,
     MICRO_MOVEMENT_WINDOW_FRAMES,
     MICROSACCADE_VELOCITY_THRESHOLD,
     NOSE_BRIDGE_INDICES,
-    SCORE_BORDERLINE,
     SCORE_EXCESSIVE,
     SCORE_NATURAL,
-    SCORE_SUSPICIOUS,
-    VARIANCE_GATE_DISPLACEMENT_FLOOR,
-    VARIANCE_SAMPLE_INDICES,
     _score_for_mean_displacement,
     detect_microsaccades,
     micro_movement_score,
@@ -27,11 +18,9 @@ from core.algorithms.layer5_behavioral import (
 # Enough indices for both nose-bridge (max 10) and left iris (max 472).
 _MIN_LANDMARK_COUNT = 478
 
-# Canonical neutral positions for every landmark the variance gate reads.
-# Mirrors `_CANONICAL_LANDMARKS` in `generate_golden_fixtures.py` and the
-# `canonical` map in `Layer5BehavioralTest.kt`. Keeping these three in
-# lockstep is what makes the rigid-body vs articulated discrimination
-# testable without constructing full 478-point frames by hand.
+# Canonical neutral positions for every landmark Layer 5 reads. Mirrors
+# `_CANONICAL_LANDMARKS` in `generate_golden_fixtures.py` and the
+# `canonical` map in `Layer5BehavioralTest.kt`.
 _CANONICAL_LANDMARKS: dict[int, tuple[float, float]] = {
     1:   (0.50, 0.45),
     6:   (0.50, 0.40),
@@ -60,10 +49,7 @@ _CANONICAL_LANDMARKS: dict[int, tuple[float, float]] = {
 
 def _frame(positions: dict[int, tuple[float, float]]):
     """Build a frame as a list of (x, y) tuples with the canonical face
-    layout as background, then overlay per-index overrides. The canonical
-    fill means every VARIANCE_SAMPLE_INDICES landmark has a plausible
-    position, so synthetic frames exercise the rigid-body gate the same
-    way production landmark streams do."""
+    layout as background, then overlay per-index overrides."""
     frame = [(0.0, 0.0)] * _MIN_LANDMARK_COUNT
     for idx, xy in _CANONICAL_LANDMARKS.items():
         frame[idx] = xy
@@ -72,124 +58,42 @@ def _frame(positions: dict[int, tuple[float, float]]):
     return frame
 
 
-def _articulation_for(amplitude: float, seed: int, frame_index: int):
-    """Deterministic per-landmark jitter for non-nose-bridge indices.
-    Zeros out nose-bridge (6, 8, 9, 10) so tests can set displacement
-    independently via the nose-bridge overrides."""
-    if amplitude <= 0:
-        return {}
-    rng = np.random.default_rng(seed * 10_000 + frame_index)
-    out: dict[int, tuple[float, float]] = {}
-    for lid in VARIANCE_SAMPLE_INDICES:
-        if lid in (6, 8, 9, 10):
-            continue
-        cx, cy = _CANONICAL_LANDMARKS[lid]
-        jx = float(rng.standard_normal()) * amplitude
-        jy = float(rng.standard_normal()) * amplitude
-        out[lid] = (cx + jx, cy + jy)
-    return out
-
-
 def _still_frames(n: int):
-    """n copies of the same canonical frame (perfect stillness → routed
-    to NATURAL by the displacement-guarded ladder's branch 2)."""
+    """n copies of the canonical frame — zero displacement → NATURAL."""
     return [_frame({}) for _ in range(n)]
 
 
-def _translated_frames(
-    n: int, step: float, articulation: float, seed: int
-):
-    """n frames where every sampled landmark shifts by (±step, 0) each
-    frame (rigid head translation component giving the nose-bridge its
-    displacement signal), plus per-landmark Gaussian jitter of amplitude
-    `articulation` on non-nose-bridge landmarks. Mirrors the fixture
-    generator's `_landmark_sequence` physics.
-
-    - Mild articulation (≈0.003): variance stays below
-      LIVE_VARIANCE_UPPER=3e-5 (live-face signature).
-    - Large articulation (≈0.01): variance balloons well above the
-      threshold (waved-photo tracker-thrash signature).
-    """
+def _translated_frames(n: int, step: float):
+    """n frames where every canonical landmark shifts by (±step, 0)
+    each frame (rigid head translation giving the nose-bridge its
+    displacement signal)."""
     frames = []
     for i in range(n):
         dx = step * ((i % 2) * 2 - 1)
-        rng = np.random.default_rng(seed * 10_000 + i) if articulation > 0 else None
-        pos: dict[int, tuple[float, float]] = {}
-        for lid, (cx, cy) in _CANONICAL_LANDMARKS.items():
-            if lid in (6, 8, 9, 10) or rng is None:
-                pos[lid] = (cx + dx, cy)
-            else:
-                jx = float(rng.standard_normal()) * articulation
-                jy = float(rng.standard_normal()) * articulation
-                pos[lid] = (cx + dx + jx, cy + jy)
+        pos = {lid: (cx + dx, cy) for lid, (cx, cy) in _CANONICAL_LANDMARKS.items()}
         frames.append(_frame(pos))
     return frames
 
 
-def _natural_jitter_frames(
-    n: int, step: float = 0.005, articulation: float = 0.003, seed: int = 1
-):
-    """Live-face signature: head translates, non-nose landmarks jitter
-    mildly. Variance stays below LIVE_VARIANCE_UPPER=3e-5."""
-    return _translated_frames(n, step, articulation, seed)
-
-
-def _waved_photo_frames(n: int, step: float, articulation: float = 0.01, seed: int = 3):
-    """Photo-attack signature: head translates AND non-nose landmarks
-    jitter chaotically (MediaPipe thrashing on a 2D photo). Variance
-    balloons above LIVE_VARIANCE_UPPER=3e-5."""
-    return _translated_frames(n, step, articulation, seed)
-
-
 # ---- score ladder (direct) ----------------------------------------------
 
-def test_ladder_still_bypasses_variance_gate():
-    # Below SUSPICIOUS_UPPER: branch 2 → NATURAL regardless of variance.
-    assert _score_for_mean_displacement(0.0001, 1e-9) == SCORE_NATURAL
+def test_ladder_still_scores_natural():
+    assert _score_for_mean_displacement(0.0) == SCORE_NATURAL
+    assert _score_for_mean_displacement(0.0001) == SCORE_NATURAL
 
 
-def test_ladder_borderline_displacement_scores_borderline_ignoring_variance():
-    # Displacement in [SUSPICIOUS_UPPER, BORDERLINE_UPPER): branch 3 fires
-    # and the variance gate is NOT consulted — the branch result is the
-    # same regardless of what variance happens to be.
-    mid = (DISPLACEMENT_SUSPICIOUS_UPPER + DISPLACEMENT_BORDERLINE_UPPER) / 2
-    assert _score_for_mean_displacement(mid, 1e-10) == SCORE_BORDERLINE
-    assert _score_for_mean_displacement(mid, LIVE_VARIANCE_UPPER * 10) == SCORE_BORDERLINE
+def test_ladder_mid_band_scores_natural():
+    # Dec 2026 ladder removal: the variance gate was deleted once Dec
+    # on-device live sessions produced variance up to 7.76e-5, overlapping
+    # the photo-min of 5.57e-5. Mid-band displacement now routes to
+    # NATURAL uniformly. Photo-attack detection is L2/L3/L4's job.
+    for disp in (0.0007, 0.0015, 0.005, 0.01, 0.0149):
+        assert _score_for_mean_displacement(disp) == SCORE_NATURAL
 
 
-def test_ladder_below_variance_gate_floor_scores_natural():
-    # Displacement in [BORDERLINE_UPPER, VARIANCE_GATE_DISPLACEMENT_FLOOR):
-    # subject moving a bit but not clearly enough to trust the gate. Must
-    # route to NATURAL regardless of variance — otherwise mild-motion live
-    # users get false-rejected.
-    disp = (DISPLACEMENT_BORDERLINE_UPPER + VARIANCE_GATE_DISPLACEMENT_FLOOR) / 2
-    assert _score_for_mean_displacement(disp, 1e-10) == SCORE_NATURAL
-    assert _score_for_mean_displacement(disp, 1.0) == SCORE_NATURAL
-
-
-def test_ladder_above_gate_floor_high_variance_scores_suspicious():
-    # Waved-photo signature: motion above floor AND variance above
-    # LIVE_VARIANCE_UPPER (MediaPipe tracker thrashing on a 2D photo).
-    # Nov 2026 N=14 photo minimum: 5.57e-5.
-    disp = (VARIANCE_GATE_DISPLACEMENT_FLOOR + DISPLACEMENT_NATURAL_UPPER) / 2
-    assert _score_for_mean_displacement(disp, 5.57e-5) == SCORE_SUSPICIOUS
-    assert _score_for_mean_displacement(disp, 2.81e-4) == SCORE_SUSPICIOUS
-
-
-def test_ladder_above_gate_floor_low_variance_scores_natural():
-    # Live-face signature: motion above floor AND variance at or below
-    # LIVE_VARIANCE_UPPER (rigid skull constrains per-landmark deltas
-    # close to their mean). Nov 2026 N=14 live maximum: 2.38e-5.
-    disp = (VARIANCE_GATE_DISPLACEMENT_FLOOR + DISPLACEMENT_NATURAL_UPPER) / 2
-    assert _score_for_mean_displacement(disp, 2.38e-5) == SCORE_NATURAL
-    assert _score_for_mean_displacement(disp, 1e-10) == SCORE_NATURAL
-
-
-def test_ladder_excessive_overrides_variance():
-    assert (
-        _score_for_mean_displacement(DISPLACEMENT_NATURAL_UPPER * 2, 0.0)
-        == SCORE_EXCESSIVE
-    )
+def test_ladder_excessive_displacement_scores_excessive():
+    assert _score_for_mean_displacement(DISPLACEMENT_NATURAL_UPPER * 2) == SCORE_EXCESSIVE
+    assert _score_for_mean_displacement(1.0) == SCORE_EXCESSIVE
 
 
 # ---- micro-movement scoring ---------------------------------------------
@@ -199,61 +103,30 @@ def test_single_frame_returns_zero():
 
 
 def test_still_face_scores_natural():
-    # Nov 2026 displacement-guarded ladder: a still subject routes to
-    # branch 2 (NATURAL) before the variance gate is consulted. L2
-    # challenges are what catch still photos — Layer 5 is explicitly
-    # NOT asked to split live-still from photo-still. Was SUSPICIOUS
-    # under the old unconditional-ladder rule.
+    # A still subject → mean_disp ≈ 0 → NATURAL. L2 challenges catch the
+    # still-photo case (a tripod photo can't complete look_left).
     score = micro_movement_score(_still_frames(MICRO_MOVEMENT_WINDOW_FRAMES))
     assert score == SCORE_NATURAL
 
 
-def test_waved_photo_above_gate_floor_scores_suspicious():
-    # Photo-attack regression: a 2D printed photo waved in front of the
-    # camera produces motion ABOVE VARIANCE_GATE_DISPLACEMENT_FLOOR with
-    # chaotic per-landmark deltas (MediaPipe's tracker thrashes trying
-    # to fit a 3D mesh to a flat surface). Nov 2026 session-14 field
-    # case: meanDisp=9.33e-3, variance=6.19e-5 — leaked through the
-    # pre-inversion low-variance gate as L5=1.0.
-    disp = (VARIANCE_GATE_DISPLACEMENT_FLOOR + DISPLACEMENT_NATURAL_UPPER) / 2
-    frames = _waved_photo_frames(
-        MICRO_MOVEMENT_WINDOW_FRAMES, step=disp / 2, articulation=0.01
-    )
-    assert micro_movement_score(frames) == SCORE_SUSPICIOUS
-
-
-def test_natural_jitter_scores_natural():
-    frames = _natural_jitter_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=0.005)
-    score = micro_movement_score(frames)
-    assert score == SCORE_NATURAL
+def test_natural_motion_scores_natural():
+    frames = _translated_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=0.005)
+    assert micro_movement_score(frames) == SCORE_NATURAL
 
 
 def test_excessive_motion_scores_excessive():
-    # Step so large that mean_disp > DISPLACEMENT_NATURAL_UPPER.
-    frames = _natural_jitter_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=0.1)
-    score = micro_movement_score(frames)
-    assert score == SCORE_EXCESSIVE
+    frames = _translated_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=0.1)
+    assert micro_movement_score(frames) == SCORE_EXCESSIVE
 
 
-def test_borderline_jitter_scores_borderline():
-    # Pick a nose-bridge motion whose displacement lands in
-    # [SUSPICIOUS_UPPER, BORDERLINE_UPPER). Alternate 0 ↔ step so the
-    # per-pair delta equals `step` directly (no doubling). Branch 3
-    # fires regardless of variance, so articulation amplitude here
-    # doesn't matter.
-    step = (DISPLACEMENT_SUSPICIOUS_UPPER + DISPLACEMENT_BORDERLINE_UPPER) / 2
-    frames = []
-    for i in range(MICRO_MOVEMENT_WINDOW_FRAMES):
-        dx = step if i % 2 == 1 else 0.0
-        pos = {
-            6:  (0.50 + dx, 0.40),
-            8:  (0.50 + dx, 0.42),
-            9:  (0.50 + dx, 0.44),
-            10: (0.50 + dx, 0.30),
-        }
-        pos.update(_articulation_for(0.003, seed=2, frame_index=i))
-        frames.append(_frame(pos))
-    assert micro_movement_score(frames) == SCORE_BORDERLINE
+def test_slightly_still_live_user_scores_natural():
+    # Regression for the Dec 2026 BORDERLINE collapse + variance-gate
+    # deletion: a live user whose per-pair displacement lands in the old
+    # BORDERLINE band (0.0005..0.001) must route to NATURAL. Previously
+    # scored BORDERLINE=0.5 and false-rejected on-device sessions 4 + 6.
+    step = (DISPLACEMENT_SUSPICIOUS_UPPER + 0.001) / 2
+    frames = _translated_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=step)
+    assert micro_movement_score(frames) == SCORE_NATURAL
 
 
 # ---- microsaccade detection ---------------------------------------------
@@ -304,8 +177,6 @@ def test_isolated_spike_does_not_fire():
     the min-pair-count of 2."""
     small_step = MICROSACCADE_VELOCITY_THRESHOLD / 10
     big_jump = MICROSACCADE_VELOCITY_THRESHOLD * 5
-    # positions produce velocities: [small, big, small, small] — zero
-    # qualifying pairs (both-ends-over-threshold).
     xs = [0.3, 0.3 + small_step, 0.3 + small_step + big_jump,
           0.3 + small_step + big_jump + small_step,
           0.3 + small_step + big_jump + 2 * small_step]

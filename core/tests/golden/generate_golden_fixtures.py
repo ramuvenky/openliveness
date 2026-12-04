@@ -78,6 +78,7 @@ def _orchestrator_fixtures() -> None:
                     layer4_lbp_score=0.85,
                     layer4_fourier_score=0.9,
                     layer5_behavioral_score=0.7,
+                    layer3_pulse_detected=True,
                 )
                 ambient = AmbientConditions(
                     low_light_detected=low_light,
@@ -91,6 +92,7 @@ def _orchestrator_fixtures() -> None:
                             "layer2_challenge_completed": scores.layer2_challenge_completed,
                             "layer2_challenge_score": scores.layer2_challenge_score,
                             "layer3_rppg_confidence": scores.layer3_rppg_confidence,
+                            "layer3_pulse_detected": scores.layer3_pulse_detected,
                             "layer4_lbp_score": scores.layer4_lbp_score,
                             "layer4_fourier_score": scores.layer4_fourier_score,
                             "layer5_behavioral_score": scores.layer5_behavioral_score,
@@ -125,6 +127,7 @@ def _orchestrator_fixtures() -> None:
                 "layer2_challenge_completed": False,
                 "layer2_challenge_score": 0.0,
                 "layer3_rppg_confidence": 0.9,
+                "layer3_pulse_detected": True,
                 "layer4_lbp_score": 0.9,
                 "layer4_fourier_score": 0.9,
                 "layer5_behavioral_score": 0.9,
@@ -153,6 +156,7 @@ def _orchestrator_fixtures() -> None:
                 layer4_lbp_score=0.5,
                 layer4_fourier_score=0.5,
                 layer5_behavioral_score=1.0,
+                layer3_pulse_detected=False,
             )
             ambient = AmbientConditions(
                 low_light_detected=low_light,
@@ -166,6 +170,7 @@ def _orchestrator_fixtures() -> None:
                         "layer2_challenge_completed": True,
                         "layer2_challenge_score": 0.9,
                         "layer3_rppg_confidence": 0.0,
+                        "layer3_pulse_detected": False,
                         "layer4_lbp_score": 0.5,
                         "layer4_fourier_score": 0.5,
                         "layer5_behavioral_score": 1.0,
@@ -183,6 +188,56 @@ def _orchestrator_fixtures() -> None:
                     "weights_applied": result.weights_applied,
                 },
             })
+    # 2026-12-03 photo-attack regression: a held photo satisfied L2,
+    # L3's task #330 BPM-in-range gate zeroed confidence on 41.8-BPM
+    # sway (pulse_detected=True yet confidence=0), L5 falsely fired
+    # micro-saccade on hand-sway parallax. The (a) fix in this release
+    # narrows L3 abstention so pulse_detected=True keeps L3 as a 0-vote
+    # in the sum instead of renormalizing its weight away.
+    #
+    # Even with (a), these numbers still pass at 0.765 in low light
+    # (0.9*0.50 + 0*0.10 + 0.15*0.10 + 0*0 + 1.0*0.30). This case
+    # documents that gap: (a) alone is not enough; L5 must stop false-
+    # firing on photo sway for this attack to fail. Tracked by the
+    # next L5 microsaccade hardening task.
+    photo_scores = LayerScores(
+        layer2_challenge_completed=True,
+        layer2_challenge_score=0.9,
+        layer3_rppg_confidence=0.0,
+        layer4_lbp_score=0.15,
+        layer4_fourier_score=0.155,
+        layer5_behavioral_score=1.0,
+        layer3_pulse_detected=True,
+    )
+    photo_ambient = AmbientConditions(
+        low_light_detected=True, motion_detected=False
+    )
+    result = orchestrate(photo_scores, photo_ambient, hardware_attestation_verified=True)
+    cases.append({
+        "name": "photo_attack_2026_12_03_a_narrowing_known_gap",
+        "inputs": {
+            "layer_scores": {
+                "layer2_challenge_completed": True,
+                "layer2_challenge_score": 0.9,
+                "layer3_rppg_confidence": 0.0,
+                "layer3_pulse_detected": True,
+                "layer4_lbp_score": 0.15,
+                "layer4_fourier_score": 0.155,
+                "layer5_behavioral_score": 1.0,
+            },
+            "ambient_conditions": {
+                "low_light_detected": True,
+                "motion_detected": False,
+            },
+            "hardware_attestation_verified": True,
+        },
+        "expected": {
+            "decision": result.decision,
+            "assurance_level": result.assurance_level,
+            "weighted_score": result.weighted_score,
+            "weights_applied": result.weights_applied,
+        },
+    })
     _write("orchestrator", {"cases": cases})
 
 
@@ -304,12 +359,10 @@ def _landmark_sequence(
       on top of head motion; iris landmarks get an extra `iris_step * i`
       x-displacement so head-relative velocity = iris_step per frame.
     - `articulation` is a per-frame per-landmark random jitter amplitude
-      applied to non-nose-bridge landmarks only (keeping nose-bridge
-      deterministic so the displacement branch is predictable). Mild
-      values (≈0.003) keep variance below LIVE_VARIANCE_UPPER=3e-5
-      (live-face signature: rigid skull constrains per-landmark deltas
-      close to their mean); larger values (≈0.01) blow variance well
-      past 3e-5 (MediaPipe tracker thrashing on a waved 2D photo).
+      applied to non-nose-bridge landmarks only. Kept as a parameter so
+      microsaccade seed-replay stays byte-identical with the pre-Dec-2026
+      fixtures; the score ladder itself no longer consumes per-landmark
+      variance.
     """
     rng = np.random.default_rng(seed)
     nose_bridge = {6, 8, 9, 10}
@@ -401,23 +454,17 @@ def _layer4_lbp_fixtures() -> None:
 
 def _layer5_fixtures() -> None:
     cases = []
-    # `articulation` injects per-landmark jitter. The Nov 2026 inverted
-    # variance gate (post N=14 on-device calibration) routes displacement
-    # ABOVE VARIANCE_GATE_DISPLACEMENT_FLOOR (0.002) by variance:
-    #   - variance < LIVE_VARIANCE_UPPER (3e-5) → NATURAL (live face)
-    #   - variance > LIVE_VARIANCE_UPPER       → SUSPICIOUS (MediaPipe
-    #     thrashing on a waved 2D photo). Articulation 0.003 produces
-    #     variance ≈ 1.8e-5 (live-plausible); 0.01 produces variance
-    #     ≈ 2e-4 (photo-thrash range: on-device 5.57e-5 → 2.81e-4).
-    # Scenarios:
-    #   - still_face: branch 2 (NATURAL, no displacement)
-    #   - waved_photo_above_gate_floor: branch 5 (SUSPICIOUS, high variance)
-    #   - natural_jitter: branch 6 (NATURAL, live articulated motion)
-    #   - natural_with_saccade: saccade detection path with articulation
+    # Dec 2026 ladder is 2 branches:
+    #   - mean_disp > DISPLACEMENT_NATURAL_UPPER (0.015) → EXCESSIVE (0.6)
+    #   - otherwise                                      → NATURAL (1.0)
+    # The pre-Dec-2026 variance gate was removed once live on-device
+    # variance overlapped the photo-min; L2/L3/L4 carry photo detection.
+    # `articulation` is kept in the generator signature for seed parity
+    # with previously-captured microsaccade inputs but no longer affects
+    # the score branch.
     scenarios = [
         ("natural_jitter_no_saccade",     {"step": 0.005, "iris_step": 0.0001, "frames": 60, "articulation": 0.003}),
         ("still_face_no_saccade",         {"step": 0.0,   "iris_step": 0.0,    "frames": 60, "articulation": 0.0}),
-        ("waved_photo_above_gate_floor",  {"step": 0.0025,"iris_step": 0.0,    "frames": 60, "articulation": 0.01}),
         ("natural_with_saccade",          {"step": 0.005, "iris_step": 0.03,   "frames": 10, "articulation": 0.003}),
     ]
     for name, cfg in scenarios:

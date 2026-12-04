@@ -1,5 +1,6 @@
 package dev.openliveness
 
+import dev.openliveness.layers.BlinkDetector
 import dev.openliveness.layers.Challenge
 import dev.openliveness.layers.ChallengeSequencer
 import dev.openliveness.layers.FaceLandmark
@@ -53,13 +54,16 @@ class Layer2RunnerTest {
         return lm(p)
     }
 
-    // BlinkDetector requires a 10-frame open-eye calibration window
-    // before the fire path is live (see BlinkDetector docstring). The
-    // sequencer-level tests here always lead with a BLINK step, so
-    // every scripted stream needs the warmup frames prepended.
+    // BlinkDetector requires an EAR-stability pre-gate window
+    // (STABILITY_WINDOW_FRAMES - 1 frames that return false) followed
+    // by a CALIBRATION_FRAMES-sample calibration window before the fire
+    // path is live. The sequencer-level tests here always lead with a
+    // BLINK step, so every scripted stream needs the full warmup
+    // prepended. See BlinkDetector kdoc for the pre-gate rationale.
     private fun blinkWarmupFrames(startT: Double): List<LandmarkFrame> {
         val neutral = lm(neutralFace())
-        return (0 until 10).map { i -> frame(neutral, startT + i * 0.033) }
+        val total = BlinkDetector.STABILITY_WINDOW_FRAMES - 1 + BlinkDetector.CALIBRATION_FRAMES
+        return (0 until total).map { i -> frame(neutral, startT + i * 0.033) }
     }
 
     // MARK: - Happy path

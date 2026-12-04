@@ -200,3 +200,102 @@ def test_layer3_abstention_does_not_rescue_photo_attack():
     )
     result = orchestrate(scores, AmbientConditions())
     assert result.decision == "fail"
+
+
+# ---- v0.2.1 screen-attack hardening: IAL2 requires an L3 vote ------------
+
+def test_screen_replay_attack_cannot_earn_ial2_even_with_hw_attestation():
+    """The scenario the v0.2.1 IAL2 gate was built to block: an attacker
+    holds phone-B showing a live camera feed up to phone-A running the
+    SDK. L2 passes (real blink/gaze geometry on the display), L4 passes
+    (phone screens look face-like enough at viewing distance), L5 passes
+    (real face motion on screen → real micro-movement), but L3 can't
+    measure pulse through a display → confidence=0 → abstention.
+    Pre-hardening, the abstention renorm let this ride all the way to
+    IAL2. Now it caps at software_only. Hardware attestation is explicitly
+    True to prove the new L3-vote requirement — not the hw gate — is
+    what blocks IAL2 on the screen-replay path. Mirrors the Kotlin test
+    `screen-replay attack cannot earn IAL2 even with hardware attestation`."""
+    screen_replay = LayerScores(
+        layer2_challenge_completed=True,
+        layer2_challenge_score=0.9,
+        layer3_rppg_confidence=0.0,
+        layer4_lbp_score=0.9,
+        layer4_fourier_score=0.0,
+        layer5_behavioral_score=0.9,
+    )
+    result = orchestrate(
+        screen_replay, AmbientConditions(), hardware_attestation_verified=True
+    )
+    # Decision still passes under abstention renorm — the gate that
+    # blocks IAL2 is the L3-vote requirement, not the decision tier.
+    assert result.decision == "pass"
+    assert result.assurance_level == "software_only"
+
+
+def test_layer3_abstention_blocks_ial2_in_normal_light():
+    """Parity with the Kotlin
+    `layer3 abstention with strong others passes but downgrades to software_only`
+    test. Confirms L3 abstention → software_only applies independent of
+    ambient conditions, so we aren't silently relying on the low-light
+    weight shift to drag the weighted sum below PASS_THRESHOLD."""
+    scores = LayerScores(
+        layer2_challenge_completed=True,
+        layer2_challenge_score=0.9,
+        layer3_rppg_confidence=0.0,
+        layer4_lbp_score=0.9,
+        layer4_fourier_score=0.9,
+        layer5_behavioral_score=0.9,
+    )
+    result = orchestrate(
+        scores, AmbientConditions(), hardware_attestation_verified=True
+    )
+    assert result.decision == "pass"
+    assert result.assurance_level == "software_only"
+
+
+# ---- 2026-12-03 photo-attack regression: (a) L3 narrow + (b) LBP veto ----
+
+def test_l3_pulse_detected_with_confidence_zero_is_zero_vote_not_abstention():
+    """2026-12-03 photo-attack regression. The task #330 BPM-in-range
+    gate zeroes L3 confidence on photo-sway signals (pulse detected
+    but bpm outside 45-110 → motion, not pulse). Pre-fix,
+    `is_layer3_abstaining` keyed on confidence alone so this looked
+    identical to "L3 saw nothing" and the weight got renormalized out
+    of the sum. Post-fix the second clause (not pulse_detected) keeps
+    L3 in the sum at its base weight, dragging the weighted score
+    down. Mirror of Kotlin
+    `l3 pulse detected with confidence zero is a zero-vote not an abstention`."""
+    attack = LayerScores(
+        layer2_challenge_completed=True,
+        layer2_challenge_score=0.9,
+        layer3_rppg_confidence=0.0,
+        layer4_lbp_score=0.15,
+        layer4_fourier_score=0.155,
+        layer5_behavioral_score=1.0,
+        layer3_pulse_detected=True,
+    )
+    abstention = LayerScores(
+        layer2_challenge_completed=True,
+        layer2_challenge_score=0.9,
+        layer3_rppg_confidence=0.0,
+        layer4_lbp_score=0.15,
+        layer4_fourier_score=0.155,
+        layer5_behavioral_score=1.0,
+        layer3_pulse_detected=False,
+    )
+    low_light = AmbientConditions(low_light_detected=True, motion_detected=False)
+    r_attack = orchestrate(attack, low_light, hardware_attestation_verified=True)
+    r_abst = orchestrate(abstention, low_light, hardware_attestation_verified=True)
+    # The non-abstention path keeps L3 as a 0-vote at base weight 0.10,
+    # so its weighted score is strictly LOWER than the abstention
+    # renormalized path. This is the mechanism (a) reintroduces.
+    assert r_attack.weighted_score < r_abst.weighted_score, (
+        "(a) must drag the weighted sum below the abstention-renorm case; "
+        f"attack={r_attack.weighted_score} abst={r_abst.weighted_score}"
+    )
+    # Even with (a), the photo still passes at 0.765 in low light. L5
+    # falsely firing at 1.0 on photo sway is the load-bearing gap
+    # that the next microsaccade hardening task must close.
+    assert r_attack.decision == "pass"
+    assert r_abst.decision == "pass"

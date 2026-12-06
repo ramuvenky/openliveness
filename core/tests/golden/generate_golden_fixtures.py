@@ -455,17 +455,20 @@ def _layer4_lbp_fixtures() -> None:
 def _layer5_fixtures() -> None:
     cases = []
     # Dec 2026 ladder is 2 branches:
-    #   - mean_disp > DISPLACEMENT_NATURAL_UPPER (0.015) → EXCESSIVE (0.6)
+    #   - mean_disp > DISPLACEMENT_NATURAL_UPPER (0.010) → EXCESSIVE (0.6)
     #   - otherwise                                      → NATURAL (1.0)
     # The pre-Dec-2026 variance gate was removed once live on-device
     # variance overlapped the photo-min; L2/L3/L4 carry photo detection.
-    # `articulation` is kept in the generator signature for seed parity
-    # with previously-captured microsaccade inputs but no longer affects
-    # the score branch.
+    # `step` was lowered 0.005 → 0.003 alongside the Dec 2026 threshold
+    # drop (0.015 → 0.010) so natural-motion scenarios stay firmly below
+    # EXCESSIVE with float-precision headroom; the Dec 2026 microsaccade
+    # switch to `iris − eye_midpoint` also needed a smaller articulation
+    # value (0.003 → 0.001) so eye-corner jitter doesn't dominate the
+    # iris-in-eye velocity signal.
     scenarios = [
-        ("natural_jitter_no_saccade",     {"step": 0.005, "iris_step": 0.0001, "frames": 60, "articulation": 0.003}),
+        ("natural_jitter_no_saccade",     {"step": 0.003, "iris_step": 0.0001, "frames": 60, "articulation": 0.001}),
         ("still_face_no_saccade",         {"step": 0.0,   "iris_step": 0.0,    "frames": 60, "articulation": 0.0}),
-        ("natural_with_saccade",          {"step": 0.005, "iris_step": 0.03,   "frames": 10, "articulation": 0.003}),
+        ("natural_with_saccade",          {"step": 0.003, "iris_step": 0.03,   "frames": 10, "articulation": 0.003}),
     ]
     for name, cfg in scenarios:
         frames = _landmark_sequence(

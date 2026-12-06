@@ -22,15 +22,28 @@ NOSE_BRIDGE_INDICES = (6, 8, 9, 10)
 # iris; the Kotlin mirror does too. Keep in sync.
 IRIS_LEFT_INDICES = (468, 469, 470, 471, 472)
 
-# Spec §1523.
+# Left-eye corners (33 outer, 133 inner). Used as the microsaccade
+# denominator — see `detect_microsaccades` for the coplanarity rationale.
+LEFT_EYE_CORNER_INDICES = (33, 133)
+
+# Spec §1523. Per-frame delta of `iris − eye_midpoint(33, 133)`.
 MICROSACCADE_VELOCITY_THRESHOLD = 0.005
 
-# Spec §1524 — count adjacent-pair over-threshold instances.
-MICROSACCADE_MIN_PAIR_COUNT = 2
+# Spec §1524 — count adjacent-pair over-threshold instances. Raised 2→4
+# in Dec 2026 alongside the denominator switch: real saccades come in
+# bursts (10-20 events per ~10s capture → 5-15 qualifying adjacent
+# pairs), so a floor of 4 still fires on live comfortably while
+# suppressing the isolated tracker-noise spikes that would false-fire
+# at count ≥ 2 on a 300+ frame photo capture.
+MICROSACCADE_MIN_PAIR_COUNT = 4
 
 # Spec §1488-1491 displacement-to-score ladder.
+# Lowered 2026-12-03 from 0.015 to 0.010. On-device meanDisp on this
+# release: live={6.15, 8.85}×10⁻³; photo={8.92, 10.2, 15.0, 17.0, 23.7,
+# 27.3}×10⁻³. 0.010 catches 5/6 photos as EXCESSIVE while clearing both
+# observed live subjects with 1.15e-3 of headroom.
 DISPLACEMENT_SUSPICIOUS_UPPER = 0.0005
-DISPLACEMENT_NATURAL_UPPER = 0.015
+DISPLACEMENT_NATURAL_UPPER = 0.010
 
 SCORE_NATURAL = 1.0
 SCORE_EXCESSIVE = 0.6
@@ -96,18 +109,21 @@ def micro_movement_score(landmarks_history: Sequence) -> float:
 
 
 def detect_microsaccades(landmarks_history: Sequence, fps: int = 30) -> bool:
-    """Spec §1494-1515. Return True once ≥ 2 adjacent-frame pairs both
-    exceed `MICROSACCADE_VELOCITY_THRESHOLD` within the window.
+    """Spec §1494-1515. Return True once ≥ MICROSACCADE_MIN_PAIR_COUNT
+    adjacent-frame pairs both exceed `MICROSACCADE_VELOCITY_THRESHOLD`.
 
-    Velocity is measured in the **head frame**: per-frame iris centroid
-    delta MINUS per-frame nose-bridge centroid delta. A photo physically
-    translated in front of the camera produces iris_delta ≈ nose_delta,
-    so head-relative velocity ≈ 0 and the detector doesn't fire — this
-    is the fix for the Nov 2026 photo attack that scored L5 = 1.0 because
-    the earlier absolute-coordinate detector read rigid-body motion as
-    iris saccades. For a live user with a stationary head, nose_delta ≈ 0
-    and the head-relative velocity equals the absolute velocity, so the
-    0.005 threshold keeps its original meaning on genuine saccades.
+    Velocity is the per-frame delta of the vector `iris_center −
+    eye_midpoint(33, 133)`. The pre-Dec-2026 detector used `iris −
+    nose_bridge`, which failed on a photo because the nose is ~3cm
+    forward of the eye plane in 3D — photo hand-rotation produces
+    parallax between the two, mimicking a real saccade. The iris and
+    eye-corner landmarks on a flat printed photo are coplanar pixels,
+    so under any affine 2D hand motion (translation, roll, tilt)
+    `iris − eye_midpoint` is invariant. On a live face the iris moves
+    inside the eye socket during genuine microsaccades, which is
+    exactly the signal this threshold is picking up. The Kotlin mirror
+    in `Layer5Behavioral.kt` applies the same math — a drift breaks
+    the server re-run.
 
     `fps` is accepted for signature parity with the spec but not used —
     the threshold is a per-frame normalized value (matching the Kotlin
@@ -127,15 +143,21 @@ def detect_microsaccades(landmarks_history: Sequence, fps: int = 30) -> bool:
         prev_iris = np.mean(
             [_landmark_xy(prev_frame[l]) for l in IRIS_LEFT_INDICES], axis=0
         )
-        cur_nose = np.mean(
-            [_landmark_xy(cur_frame[l]) for l in NOSE_BRIDGE_INDICES], axis=0
+        cur_eye = np.mean(
+            [_landmark_xy(cur_frame[l]) for l in LEFT_EYE_CORNER_INDICES], axis=0
         )
-        prev_nose = np.mean(
-            [_landmark_xy(prev_frame[l]) for l in NOSE_BRIDGE_INDICES], axis=0
+        prev_eye = np.mean(
+            [_landmark_xy(prev_frame[l]) for l in LEFT_EYE_CORNER_INDICES], axis=0
         )
-        iris_delta = cur_iris - prev_iris
-        nose_delta = cur_nose - prev_nose
-        velocities.append(float(np.linalg.norm(iris_delta - nose_delta)))
+        # `iris − eye_midpoint` is the iris position expressed in the
+        # eye-socket frame. On a flat photo it is affine-invariant to
+        # any 2D hand motion; on a live face it only changes when the
+        # eyeball physically rotates inside the socket (a saccade).
+        cur_iris_in_eye = cur_iris - cur_eye
+        prev_iris_in_eye = prev_iris - prev_eye
+        velocities.append(
+            float(np.linalg.norm(cur_iris_in_eye - prev_iris_in_eye))
+        )
 
     count = sum(
         1

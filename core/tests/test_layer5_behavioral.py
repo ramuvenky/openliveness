@@ -87,7 +87,7 @@ def test_ladder_mid_band_scores_natural():
     # on-device live sessions produced variance up to 7.76e-5, overlapping
     # the photo-min of 5.57e-5. Mid-band displacement now routes to
     # NATURAL uniformly. Photo-attack detection is L2/L3/L4's job.
-    for disp in (0.0007, 0.0015, 0.005, 0.01, 0.0149):
+    for disp in (0.0007, 0.0015, 0.005, 0.0099):
         assert _score_for_mean_displacement(disp) == SCORE_NATURAL
 
 
@@ -110,7 +110,9 @@ def test_still_face_scores_natural():
 
 
 def test_natural_motion_scores_natural():
-    frames = _translated_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=0.005)
+    # 0.004 alternating gives per-frame delta ≈ 0.008 — safely below
+    # the 0.010 DISPLACEMENT_NATURAL_UPPER threshold with FP headroom.
+    frames = _translated_frames(MICRO_MOVEMENT_WINDOW_FRAMES, step=0.004)
     assert micro_movement_score(frames) == SCORE_NATURAL
 
 
@@ -135,12 +137,13 @@ def test_still_iris_no_saccades():
     assert detect_microsaccades(_still_frames(10)) is False
 
 
-def test_two_adjacent_high_velocity_pairs_fire():
-    """Need a run of 3 consecutive over-threshold velocity frames to
-    yield 2 qualifying pairs. Construct 4 iris positions with 3 big
-    jumps between them."""
+def test_four_adjacent_high_velocity_pairs_fire():
+    """MIN_PAIR_COUNT=4 → need 5 consecutive over-threshold velocities
+    (= 4 qualifying adjacent pairs). Construct 6 iris positions with 5
+    big jumps between them. Eye corners stay at canonical, so
+    iris − eye_midpoint tracks iris translation 1:1."""
     big_jump = MICROSACCADE_VELOCITY_THRESHOLD * 5
-    xs = [0.3, 0.3 + big_jump, 0.3 + 2 * big_jump, 0.3 + 3 * big_jump]
+    xs = [0.3 + i * big_jump for i in range(6)]
     frames = []
     for x in xs:
         pos = {l: (x, 0.5) for l in range(468, 473)}
@@ -149,21 +152,22 @@ def test_two_adjacent_high_velocity_pairs_fire():
 
 
 def test_rigid_body_translation_no_saccade():
-    """Photo-attack regression: when the whole face translates (iris and
-    nose-bridge move together with no relative eye motion), the head-
-    relative velocity is 0 and the detector must not fire — even when the
-    absolute iris velocity is many times the threshold. Pre-head-relative
-    detector failed this case and leaked L5 = 1.0 on a printed-photo
-    attack held in a moving hand (Nov 2026 incident)."""
+    """Photo-attack regression (Dec 2026 switch to iris − eye_midpoint
+    denominator): when iris AND eye corners translate together under
+    rigid 2D hand motion of a printed photo, `iris − eye_midpoint` is
+    affine-invariant and the detector must stay false even when the
+    absolute iris velocity is many × the threshold."""
     big_jump = MICROSACCADE_VELOCITY_THRESHOLD * 5
     frames = []
-    for i in range(4):
+    for i in range(6):
         shift_x = big_jump * i
         pos = {
             6:  (0.50 + shift_x, 0.40),
             8:  (0.50 + shift_x, 0.42),
             9:  (0.50 + shift_x, 0.44),
             10: (0.50 + shift_x, 0.30),
+            33: (0.35 + shift_x, 0.50),
+            133: (0.45 + shift_x, 0.50),
         }
         for lid in range(468, 473):
             base_x, base_y = _CANONICAL_LANDMARKS[lid]
@@ -174,7 +178,7 @@ def test_rigid_body_translation_no_saccade():
 
 def test_isolated_spike_does_not_fire():
     """A single high-velocity frame = 1 qualifying pair at most, below
-    the min-pair-count of 2."""
+    the min-pair-count of 4."""
     small_step = MICROSACCADE_VELOCITY_THRESHOLD / 10
     big_jump = MICROSACCADE_VELOCITY_THRESHOLD * 5
     xs = [0.3, 0.3 + small_step, 0.3 + small_step + big_jump,

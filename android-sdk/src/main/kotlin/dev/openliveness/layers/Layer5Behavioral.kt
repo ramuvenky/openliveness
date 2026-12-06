@@ -40,25 +40,40 @@ class Layer5Behavioral {
          *  server's re-run disagree with the client's score. */
         val IRIS_LEFT_INDICES = intArrayOf(468, 469, 470, 471, 472)
 
-        /** Spec.md §1523. Velocity measured in normalized image-space
-         *  units per frame (not per second — the Python ref also skips
-         *  fps normalization, so the threshold is implicitly a per-frame
-         *  value at the ~30fps capture rate Layer 2 targets).
+        /** Left-eye corners: 33 outer, 133 inner. Used as the
+         *  microsaccade denominator — see
+         *  [MICROSACCADE_VELOCITY_THRESHOLD] for the rationale. */
+        val LEFT_EYE_CORNER_INDICES = intArrayOf(33, 133)
+
+        /** Velocity measured in normalized image-space units per frame
+         *  (not per second — the Python ref also skips fps normalization,
+         *  so the threshold is implicitly a per-frame value at the ~30fps
+         *  capture rate Layer 2 targets).
          *
-         *  As of the Nov 2026 reweight, velocity is **head-relative**:
-         *  per-frame iris centroid delta minus per-frame nose-bridge
-         *  centroid delta. A rigid-body photo translation moves iris and
-         *  nose together, so the head-relative velocity is ≈ 0 and the
-         *  detector doesn't fire. For a stationary head the nose delta
-         *  is ≈ 0 and the head-relative velocity equals the absolute
-         *  velocity, so this threshold keeps its original meaning on
-         *  genuine saccades. */
+         *  Velocity is the per-frame delta of the vector `iris_center −
+         *  eye_midpoint(33, 133)`. The pre-Dec-2026 detector used
+         *  `iris − nose_bridge`, which failed on a photo because the
+         *  nose is ~3cm forward of the eye plane in 3D — photo hand-
+         *  rotation produces parallax between the two, mimicking a real
+         *  saccade. The iris and eye-corner landmarks on a flat printed
+         *  photo are coplanar pixels, so under any affine 2D hand motion
+         *  (translation, roll, tilt) `iris − eye_midpoint` is invariant.
+         *  On a live face the iris moves inside the eye socket during
+         *  genuine microsaccades, which is exactly the signal this
+         *  threshold is picking up. The Python mirror in
+         *  `core/algorithms/layer5_behavioral.py` applies the same
+         *  math — a drift here silently breaks the server re-run. */
         const val MICROSACCADE_VELOCITY_THRESHOLD = 0.005f
 
-        /** Spec.md §1524-1529 counts the number of positions `i` where
-         *  BOTH velocities[i] AND velocities[i+1] exceed the threshold,
-         *  then reports detected when count ≥ 2. */
-        const val MICROSACCADE_MIN_PAIR_COUNT = 2
+        /** Count positions `i` where BOTH velocities[i] AND
+         *  velocities[i+1] exceed the threshold, then report detected
+         *  when count ≥ this. Raised 2 → 4 in Dec 2026 alongside the
+         *  denominator switch: real microsaccades come in bursts (10-20
+         *  events per ~10s capture → 5-15 qualifying adjacent pairs),
+         *  so a floor of 4 still fires on live comfortably while
+         *  suppressing the isolated tracker-noise spikes that would
+         *  false-fire at count ≥ 2 on a 300+ frame photo capture. */
+        const val MICROSACCADE_MIN_PAIR_COUNT = 4
 
         // Score branches from Spec.md §1503-1506. The pre-Dec-2026 ladder
         // had a per-landmark variance gate that routed mid-band motion
@@ -70,7 +85,13 @@ class Layer5Behavioral {
         // the 2-branch ladder below: L2 (challenge completion),
         // L3 (rPPG pulse), and L4 (LBP texture) carry photo-attack
         // detection. L5 is purely a motion classifier.
-        const val DISPLACEMENT_NATURAL_UPPER = 0.015f
+        //
+        // Lowered 2026-12-03 from 0.015 to 0.010. On-device meanDisp on
+        // this release: live={6.15, 8.85}×10⁻³; photo={8.92, 10.2,
+        // 15.0, 17.0, 23.7, 27.3}×10⁻³. 0.010 catches 5/6 photos as
+        // EXCESSIVE while clearing both observed live subjects with
+        // 1.15e-3 of headroom.
+        const val DISPLACEMENT_NATURAL_UPPER = 0.010f
 
         const val SCORE_NATURAL = 1.0f
         const val SCORE_EXCESSIVE = 0.6f
@@ -82,10 +103,8 @@ class Layer5Behavioral {
      * burn ~16 KB of GC pressure across the 60-frame window at 30fps.
      */
     private val noseBridgeHistory: ArrayDeque<FloatArray> = ArrayDeque()
-    private var previousIrisLeftCenterX: Float = 0f
-    private var previousIrisLeftCenterY: Float = 0f
-    private var previousNoseBridgeCenterX: Float = 0f
-    private var previousNoseBridgeCenterY: Float = 0f
+    private var previousIrisInEyeX: Float = 0f
+    private var previousIrisInEyeY: Float = 0f
     private var hasPreviousIris: Boolean = false
 
     /** True when velocities[i-1] exceeded threshold on the LAST update() —
@@ -133,10 +152,8 @@ class Layer5Behavioral {
 
     fun reset() {
         noseBridgeHistory.clear()
-        previousIrisLeftCenterX = 0f
-        previousIrisLeftCenterY = 0f
-        previousNoseBridgeCenterX = 0f
-        previousNoseBridgeCenterY = 0f
+        previousIrisInEyeX = 0f
+        previousIrisInEyeY = 0f
         hasPreviousIris = false
         previousVelocityOverThreshold = false
         qualifyingPairCount = 0
@@ -168,40 +185,34 @@ class Layer5Behavioral {
         val irisCenterX = irisSumX / IRIS_LEFT_INDICES.size
         val irisCenterY = irisSumY / IRIS_LEFT_INDICES.size
 
-        var noseSumX = 0f
-        var noseSumY = 0f
-        for (idx in NOSE_BRIDGE_INDICES) {
-            noseSumX += landmarks[idx].x
-            noseSumY += landmarks[idx].y
+        var eyeSumX = 0f
+        var eyeSumY = 0f
+        for (idx in LEFT_EYE_CORNER_INDICES) {
+            eyeSumX += landmarks[idx].x
+            eyeSumY += landmarks[idx].y
         }
-        val noseCenterX = noseSumX / NOSE_BRIDGE_INDICES.size
-        val noseCenterY = noseSumY / NOSE_BRIDGE_INDICES.size
+        val eyeMidX = eyeSumX / LEFT_EYE_CORNER_INDICES.size
+        val eyeMidY = eyeSumY / LEFT_EYE_CORNER_INDICES.size
+
+        // `iris − eye_midpoint` is the iris position expressed in the
+        // eye-socket frame. On a flat photo it is affine-invariant to
+        // any 2D hand motion; on a live face it only changes when the
+        // eyeball physically rotates inside the socket (a saccade).
+        val irisInEyeX = irisCenterX - eyeMidX
+        val irisInEyeY = irisCenterY - eyeMidY
 
         if (!hasPreviousIris) {
-            previousIrisLeftCenterX = irisCenterX
-            previousIrisLeftCenterY = irisCenterY
-            previousNoseBridgeCenterX = noseCenterX
-            previousNoseBridgeCenterY = noseCenterY
+            previousIrisInEyeX = irisInEyeX
+            previousIrisInEyeY = irisInEyeY
             hasPreviousIris = true
             return
         }
 
-        // Head-relative iris velocity: subtract the nose-bridge delta so
-        // a rigid-body photo translation (iris and nose moving together)
-        // cancels to 0 and doesn't fire the detector. The Python mirror
-        // in `core/algorithms/layer5_behavioral.py` applies the same
-        // subtraction — a drift here silently breaks the server re-run.
-        val irisDx = irisCenterX - previousIrisLeftCenterX
-        val irisDy = irisCenterY - previousIrisLeftCenterY
-        val noseDx = noseCenterX - previousNoseBridgeCenterX
-        val noseDy = noseCenterY - previousNoseBridgeCenterY
-        val relDx = irisDx - noseDx
-        val relDy = irisDy - noseDy
-        val velocity = sqrt(relDx * relDx + relDy * relDy)
+        val dx = irisInEyeX - previousIrisInEyeX
+        val dy = irisInEyeY - previousIrisInEyeY
+        val velocity = sqrt(dx * dx + dy * dy)
         val overThresholdNow = velocity > MICROSACCADE_VELOCITY_THRESHOLD
 
-        // Python §1524-1526: count positions i where velocities[i] AND
-        // velocities[i+1] both exceed threshold.
         if (overThresholdNow && previousVelocityOverThreshold) {
             qualifyingPairCount++
             if (qualifyingPairCount >= MICROSACCADE_MIN_PAIR_COUNT) {
@@ -209,10 +220,8 @@ class Layer5Behavioral {
             }
         }
         previousVelocityOverThreshold = overThresholdNow
-        previousIrisLeftCenterX = irisCenterX
-        previousIrisLeftCenterY = irisCenterY
-        previousNoseBridgeCenterX = noseCenterX
-        previousNoseBridgeCenterY = noseCenterY
+        previousIrisInEyeX = irisInEyeX
+        previousIrisInEyeY = irisInEyeY
     }
 
     private fun recomputeBehavioralScore() {

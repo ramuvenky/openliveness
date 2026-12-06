@@ -33,8 +33,8 @@ class Layer5BehavioralTest {
     )
 
     // Builds a 478-point landmark array seeded with the canonical layout.
-    // Override noseBridge and irisLeft to inject per-frame motion for the
-    // gesture-under-test.
+    // Override noseBridge, irisLeft, and leftEyeCorners to inject per-
+    // frame motion for the gesture-under-test.
     private fun landmarksWith(
         noseBridge: FloatArray = floatArrayOf(
             canonical[6]!!.first,  canonical[6]!!.second,
@@ -49,6 +49,10 @@ class Layer5BehavioralTest {
             canonical[471]!!.first, canonical[471]!!.second,
             canonical[472]!!.first, canonical[472]!!.second,
         ),
+        leftEyeCorners: FloatArray = floatArrayOf(
+            canonical[33]!!.first,  canonical[33]!!.second,
+            canonical[133]!!.first, canonical[133]!!.second,
+        ),
     ): FaceLandmarks {
         val pts = MutableList(FaceLandmarks.EXPECTED_COUNT) { FaceLandmark(0f, 0f) }
         for ((idx, xy) in canonical) {
@@ -58,6 +62,8 @@ class Layer5BehavioralTest {
         pts[8]  = FaceLandmark(noseBridge[2], noseBridge[3])
         pts[9]  = FaceLandmark(noseBridge[4], noseBridge[5])
         pts[10] = FaceLandmark(noseBridge[6], noseBridge[7])
+        pts[33]  = FaceLandmark(leftEyeCorners[0], leftEyeCorners[1])
+        pts[133] = FaceLandmark(leftEyeCorners[2], leftEyeCorners[3])
         for (k in 0 until 5) {
             pts[468 + k] = FaceLandmark(irisLeft[k * 2], irisLeft[k * 2 + 1])
         }
@@ -114,13 +120,12 @@ class Layer5BehavioralTest {
         assertEquals(1.0f, score(0.0007f), 0f)
         assertEquals(1.0f, score(0.0015f), 0f)
         assertEquals(1.0f, score(0.005f), 0f)
-        assertEquals(1.0f, score(0.01f), 0f)
-        assertEquals(1.0f, score(0.0149f), 0f)
+        assertEquals(1.0f, score(0.0099f), 0f)
     }
 
     @Test
     fun `score ladder excessive displacement scores excessive`() {
-        assertEquals(0.6f, score(0.0151f), 0f)
+        assertEquals(0.6f, score(0.0101f), 0f)
         assertEquals(0.6f, score(1.0f), 0f)
     }
 
@@ -135,9 +140,11 @@ class Layer5BehavioralTest {
 
     @Test
     fun `natural motion yields natural score`() {
+        // 0.004 alternating gives per-frame delta ≈ 0.008 — safely below
+        // the 0.010 DISPLACEMENT_NATURAL_UPPER threshold with FP headroom.
         val l = Layer5Behavioral()
         for (i in 0 until 60) {
-            val dx = 0.005f * (if (i % 2 == 0) 1f else -1f)
+            val dx = 0.004f * (if (i % 2 == 0) 1f else -1f)
             l.update(landmarksWith(noseBridge = noseBridgeShifted(dx, 0f)))
         }
         assertEquals(1.0f, l.behavioralScore, 1e-6f)
@@ -195,13 +202,19 @@ class Layer5BehavioralTest {
     }
 
     @Test
-    fun `microsaccade detected on three consecutive high-velocity frames`() {
+    fun `microsaccade detected on five consecutive high-velocity frames`() {
+        // MIN_PAIR_COUNT=4 → need 5 adjacent over-threshold velocities
+        // → 6 iris positions with 5 high-velocity transitions between
+        // them. Eye corners stay at canonical, so iris − eye_midpoint
+        // tracks iris translation 1:1.
         val l = Layer5Behavioral()
         val positions = listOf(
             floatArrayOf(0.40f, 0.50f, 0.41f, 0.50f, 0.40f, 0.51f, 0.39f, 0.50f, 0.40f, 0.49f),
             floatArrayOf(0.42f, 0.50f, 0.43f, 0.50f, 0.42f, 0.51f, 0.41f, 0.50f, 0.42f, 0.49f),
             floatArrayOf(0.44f, 0.50f, 0.45f, 0.50f, 0.44f, 0.51f, 0.43f, 0.50f, 0.44f, 0.49f),
             floatArrayOf(0.46f, 0.50f, 0.47f, 0.50f, 0.46f, 0.51f, 0.45f, 0.50f, 0.46f, 0.49f),
+            floatArrayOf(0.48f, 0.50f, 0.49f, 0.50f, 0.48f, 0.51f, 0.47f, 0.50f, 0.48f, 0.49f),
+            floatArrayOf(0.50f, 0.50f, 0.51f, 0.50f, 0.50f, 0.51f, 0.49f, 0.50f, 0.50f, 0.49f),
         )
         for (iris in positions) {
             l.update(landmarksWith(irisLeft = iris))
@@ -211,17 +224,23 @@ class Layer5BehavioralTest {
 
     @Test
     fun `microsaccade not detected when face translates rigidly`() {
-        // Photo-attack regression (Nov 2026): when the whole face
-        // translates — iris AND nose-bridge moving together with no
-        // relative eye motion — the head-relative velocity is 0 and
-        // the detector must stay false.
+        // Photo-attack regression (Dec 2026 switch to iris − eye_midpoint
+        // denominator): when iris AND eye corners translate together
+        // under rigid 2D hand motion of a printed photo, `iris −
+        // eye_midpoint` is affine-invariant and the detector must stay
+        // false even when the absolute iris velocity is many × the
+        // threshold.
         val l = Layer5Behavioral()
         val bigJump = Layer5Behavioral.MICROSACCADE_VELOCITY_THRESHOLD * 5f
-        for (i in 0 until 4) {
+        for (i in 0 until 6) {
             val shift = bigJump * i
             l.update(
                 landmarksWith(
                     noseBridge = noseBridgeShifted(shift, 0f),
+                    leftEyeCorners = floatArrayOf(
+                        canonical[33]!!.first  + shift, canonical[33]!!.second,
+                        canonical[133]!!.first + shift, canonical[133]!!.second,
+                    ),
                     irisLeft = floatArrayOf(
                         0.40f + shift, 0.50f,
                         0.41f + shift, 0.50f,
@@ -243,6 +262,8 @@ class Layer5BehavioralTest {
             floatArrayOf(0.42f, 0.50f, 0.43f, 0.50f, 0.42f, 0.51f, 0.41f, 0.50f, 0.42f, 0.49f),
             floatArrayOf(0.44f, 0.50f, 0.45f, 0.50f, 0.44f, 0.51f, 0.43f, 0.50f, 0.44f, 0.49f),
             floatArrayOf(0.46f, 0.50f, 0.47f, 0.50f, 0.46f, 0.51f, 0.45f, 0.50f, 0.46f, 0.49f),
+            floatArrayOf(0.48f, 0.50f, 0.49f, 0.50f, 0.48f, 0.51f, 0.47f, 0.50f, 0.48f, 0.49f),
+            floatArrayOf(0.50f, 0.50f, 0.51f, 0.50f, 0.50f, 0.51f, 0.49f, 0.50f, 0.50f, 0.49f),
         )
         for (iris in positions) l.update(landmarksWith(irisLeft = iris))
         assertTrue(l.microsaccadeDetected)
@@ -269,6 +290,8 @@ class Layer5BehavioralTest {
             floatArrayOf(0.42f, 0.50f, 0.43f, 0.50f, 0.42f, 0.51f, 0.41f, 0.50f, 0.42f, 0.49f),
             floatArrayOf(0.44f, 0.50f, 0.45f, 0.50f, 0.44f, 0.51f, 0.43f, 0.50f, 0.44f, 0.49f),
             floatArrayOf(0.46f, 0.50f, 0.47f, 0.50f, 0.46f, 0.51f, 0.45f, 0.50f, 0.46f, 0.49f),
+            floatArrayOf(0.48f, 0.50f, 0.49f, 0.50f, 0.48f, 0.51f, 0.47f, 0.50f, 0.48f, 0.49f),
+            floatArrayOf(0.50f, 0.50f, 0.51f, 0.50f, 0.50f, 0.51f, 0.49f, 0.50f, 0.50f, 0.49f),
         )
         for (iris in positions) l.update(landmarksWith(irisLeft = iris))
         assertTrue(l.microsaccadeDetected)

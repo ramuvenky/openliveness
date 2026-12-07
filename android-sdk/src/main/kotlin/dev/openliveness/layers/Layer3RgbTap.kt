@@ -1,5 +1,7 @@
 package dev.openliveness.layers
 
+import kotlin.math.hypot
+
 /**
  * One frame's mean R/G/B across the combined skin regions. Floats so the
  * downstream Layer 3 POS pipeline (Phase 4 Step 4) can run its channel
@@ -125,11 +127,23 @@ object SkinRegionExtractor {
         if (width <= 0 || height <= 0) return null
         if (pixels.size < width * height) return null
 
-        val leftX = if (flipX) 1f - landmarks[FACE_RIGHT_ANCHOR].x else landmarks[FACE_LEFT_ANCHOR].x
-        val rightX = if (flipX) 1f - landmarks[FACE_LEFT_ANCHOR].x else landmarks[FACE_RIGHT_ANCHOR].x
-        val faceWidth = rightX - leftX
-        if (faceWidth <= 0f) return null
-        val half = ROI_HALF_SIZE_FACE_WIDTH_FRAC * faceWidth
+        // Face size for ROI scaling. Hypot of the (dx, dy) between the
+        // two face anchors so the metric is orientation-invariant — on
+        // a portrait phone the camera sensor is landscape, landmarks
+        // come back in sensor-raw (sideways) coords, and a plain
+        // |anchorRight.x - anchorLeft.x| collapses to ~0 (the anchors
+        // stack vertically). That under-sizes the ROI to sub-pixel
+        // widths and most frames clip out of meanSkinRgb, starving
+        // Layer-3's POS-rPPG of samples. Using the diagonal keeps the
+        // ROI proportional to the actual face regardless of which axis
+        // the face is aligned to.
+        val leftAnchorX = if (flipX) 1f - landmarks[FACE_RIGHT_ANCHOR].x else landmarks[FACE_LEFT_ANCHOR].x
+        val rightAnchorX = if (flipX) 1f - landmarks[FACE_LEFT_ANCHOR].x else landmarks[FACE_RIGHT_ANCHOR].x
+        val leftAnchorY = landmarks[FACE_LEFT_ANCHOR].y
+        val rightAnchorY = landmarks[FACE_RIGHT_ANCHOR].y
+        val faceSize = hypot(rightAnchorX - leftAnchorX, rightAnchorY - leftAnchorY)
+        if (faceSize <= 0f) return null
+        val half = ROI_HALF_SIZE_FACE_WIDTH_FRAC * faceSize
 
         // Longs on purpose: a 1080p ROI × 3 regions × 255 max channel
         // value is ~1.5e9 — safely under Long.MAX but overflowing a

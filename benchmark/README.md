@@ -104,14 +104,14 @@ raise `NotImplementedError` until a wired-in copy is available.
 |------------------------|------------|------------|------------|-----------|
 | sample unit            | frames     | frames     | clips      | clips     |
 | n_samples              | 1969       | 1969       | 160        | 160       |
-| AUC                    | **0.7797** | 0.6167     | 0.4844     | 0.7481    |
-| optimal threshold      | 0.3084     | 0.1656     | 0.3595     | 0.2458    |
-| APCER @ optimal        | 0.2711     | 0.1993     | 0.3000     | 0.3083    |
-| BPCER @ optimal        | 0.3078     | 0.5738     | 0.6250     | 0.3000    |
-| **HTER @ optimal**     | **0.2895** | 0.3865     | 0.4625     | 0.3042    |
-| APCER @ default (0.5)  | 0.1070     | 0.0000     | 0.1417     | 0.0000    |
-| BPCER @ default (0.5)  | 0.5446     | 1.0000     | 0.9250     | 0.8750    |
-| HTER @ default (0.5)   | 0.3258     | 0.5000     | 0.5333     | 0.4375    |
+| AUC                    | **0.7673** | 0.6167     | 0.4844     | 0.7204    |
+| optimal threshold      | 0.3722     | 0.1656     | 0.3595     | 0.2384    |
+| APCER @ optimal        | 0.1711     | 0.1993     | 0.3000     | 0.3833    |
+| BPCER @ optimal        | 0.4135     | 0.5738     | 0.6250     | 0.2000    |
+| **HTER @ optimal**     | **0.2923** | 0.3865     | 0.4625     | 0.2917    |
+| APCER @ default (0.5)  | 0.1085     | 0.0000     | 0.1417     | 0.0250    |
+| BPCER @ default (0.5)  | 0.5355     | 1.0000     | 0.9250     | 0.9250    |
+| HTER @ default (0.5)   | 0.3220     | 0.5000     | 0.5333     | 0.4750    |
 
 **Bold** = best column.
 
@@ -120,8 +120,20 @@ raise `NotImplementedError` until a wired-in copy is available.
 **LBP (`tflite-lbp`)** — Local Binary Pattern texture classifier.
 The one scorer with trained weights (LinearSVC + Platt calibration
 on the 15-client train split, then exported to TFLite). Best of
-the four on both AUC and HTER. This is the number quoted in the
-Android AAR's model card.
+the four on AUC and co-leads on HTER with the combined scorer.
+This is the number quoted in the Android AAR's model card.
+
+The LinearSVC is fit with `class_weight="balanced"` — the MSU-MFSD
+train split has roughly 2.6× more attacks than lives (6 attack
+videos per client vs 2 real), and without class weighting the
+decision boundary compressed the live-score distribution hard
+enough that the mean Platt-calibrated `predict_proba` on honest
+test-split frames was 0.195. Weighted training lifts that to
+0.443 (median 0.158 → 0.464) with AUC essentially unchanged
+(0.7797 → 0.7673). The `class_weight="balanced"` setting is what
+makes the probability score usable as a component of the
+orchestrator's weighted sum rather than a hard threshold-at-0.5
+classifier.
 
 **Fourier (`fourier`)** — FFT ring-energy ratio (Spec §1424-1448).
 Closed-form detector; no weights. Lower AUC than LBP (0.617 vs
@@ -160,11 +172,11 @@ pos-rppg's per-clip confidence. Weights are renormalized from
 corpora can measure (no L2 challenge, no L5 micro-movement): LBP
 ≈ 0.556, Fourier ≈ 0.222, pos-rppg ≈ 0.222. Beats the two weaker
 single layers (Fourier and pos-rppg) on both AUC and HTER. Still
-does **not** beat LBP alone on AUC (0.748 vs 0.780) — fusing with
+does **not** beat LBP alone on AUC (0.720 vs 0.767) — fusing with
 a below-chance pos-rppg component cannot outperform ignoring it on
 a corpus where pos-rppg performs below chance. What the fusion
 *does* buy is a better BPCER operating point than any single scorer
-at the swept-optimal threshold (0.300 vs LBP's 0.308), which
+at the swept-optimal threshold (0.200 vs LBP's 0.414), which
 matters for user experience in production.
 
 **Default-threshold 0.5 is degenerate for the two closed-form

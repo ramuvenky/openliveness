@@ -1,5 +1,6 @@
 package dev.openliveness.layers
 
+import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
@@ -62,6 +63,8 @@ data class Layer3Result(
 class Layer3RPPG : RGBSampleSink {
 
     companion object {
+        private const val TAG = "OpenLivenessL3"
+
         /** Nominal capture rate; actual rate is derived from timestamps
          *  on [compute] and used for the frequency axis so a 24fps
          *  thermal-throttled stream doesn't shift the bpm estimate by
@@ -75,26 +78,54 @@ class Layer3RPPG : RGBSampleSink {
         const val LOW_FREQ_HZ: Float = 0.7f
         const val HIGH_FREQ_HZ: Float = 3.0f
 
-        /** Spec §1397 — valid-user bpm window. 50 is the resting floor
-         *  for adults; 110 is a very generous ceiling that still
+        /** Spec §1397 — valid-user bpm window. 45 is the lowered floor:
+         *  the AHA's healthy-adult resting-HR range is 40-100 BPM; on-
+         *  device 2026-12-03 live sessions showed a genuine subject
+         *  pulse at 48-50 BPM repeatedly (3 independent 12-20s captures,
+         *  SNR 9-10 dB), which the prior 50-BPM floor rejected as "out
+         *  of physio range" and zeroed. 45 keeps one FFT bin of margin
+         *  below typical readings while still rejecting pathologically
+         *  slow peaks. 110 is a very generous ceiling that still
          *  excludes motion artefacts (which pile up at the Nyquist
-         *  edge). */
-        const val BPM_IN_RANGE_LO: Float = 50f
+         *  edge). The FFT in-band mask (0.7 Hz = 42 BPM) remains the
+         *  hard floor; 45 sits inside it. */
+        const val BPM_IN_RANGE_LO: Float = 45f
         const val BPM_IN_RANGE_HI: Float = 110f
 
         /** Spec §1396 + §1403-1404. In low light the camera noise floor
-         *  rises, so we both relax the detection threshold AND multiply
-         *  the confidence down — the signal is less reliable even when
-         *  it clears the (lower) bar. */
+         *  rises, so we relax the detection threshold.
+         *
+         *  LOW_LIGHT_CONFIDENCE_SCALE was 0.7 pre-2026-12-03: an extra
+         *  multiplicative damp on top of the threshold relaxation. On-
+         *  device evidence showed this double-penalised honest users: a
+         *  live subject with lowLight=true + SNR 8.79 dB (6.79 dB above
+         *  the relaxed 2.0 threshold) was earning conf=0.475, dragging
+         *  the weighted sum to 0.70 — above inconclusive but below
+         *  pass=0.75. The threshold relaxation alone is the right amount
+         *  of conservatism; a signal that clears the (relaxed) floor by
+         *  the full confidence ramp is as trustworthy as one that cleared
+         *  the normal floor by the same margin. Set to 1.0 to remove the
+         *  damp. Kept as a const so the lever is visible and flippable
+         *  if a future field study justifies reintroducing it. */
         const val SNR_THRESHOLD_DB_NORMAL: Float = 3.0f
         const val SNR_THRESHOLD_DB_LOW_LIGHT: Float = 2.0f
-        const val LOW_LIGHT_CONFIDENCE_SCALE: Float = 0.7f
+        const val LOW_LIGHT_CONFIDENCE_SCALE: Float = 1.0f
 
         /** Spec §1360 — minimum 10 seconds at 30fps = 300 samples. In
          *  low light we require 20s (§1403) because the extra window
          *  compensates for the lower per-frame SNR via longer
-         *  integration. */
-        const val MIN_SAMPLES_NORMAL: Int = 300
+         *  integration.
+         *
+         *  Deviation from Spec: 360 (12s) instead of 300 (10s) for
+         *  normal light. At 300 samples the FFT bin width is fs/N =
+         *  6 BPM, so a live user whose true HR sits just above the
+         *  50-BPM band floor can bin-leak to the 48-BPM bin and the
+         *  `bpmInRange` gate zeroes confidence — observed on-device
+         *  as 41.8 / 47.7 BPM peaks on healthy subjects. 360 samples
+         *  drops the bin width to 5 BPM and places a bin exactly at
+         *  50 BPM, closing the leakage. +2s latency vs the spec
+         *  minimum; low-light path unchanged. */
+        const val MIN_SAMPLES_NORMAL: Int = 360
         const val MIN_SAMPLES_LOW_LIGHT: Int = 600
 
         /** Hard cap — stop collecting after 30s even if the session
@@ -104,11 +135,21 @@ class Layer3RPPG : RGBSampleSink {
          *  on a well-lit face). */
         const val MAX_SAMPLES: Int = 900
 
-        /** SNR → confidence ramp denominator (Spec §1398). 10 dB above
+        /** SNR → confidence ramp denominator (Spec §1398). 7 dB above
          *  the detection threshold maps to confidence=1.0; the ramp is
          *  linear in dB. Snapshotted here so the ladder is visible
-         *  without re-deriving the Python expression. */
-        const val CONFIDENCE_RAMP_DB: Float = 10f
+         *  without re-deriving the Python expression.
+         *
+         *  Was 10 pre-2026-12-03. On-device, honest subjects clear the
+         *  normal threshold (3 dB) by 5-7 dB routinely; a 10 dB ramp
+         *  meant conf topped out at 0.5-0.7 even on clean pulses, which
+         *  stacked with the (now-removed) low-light damp to keep
+         *  live-user weighted sums stuck below pass. 7 dB headroom above
+         *  the detection threshold still gives a well-defined "excellent
+         *  signal" top anchor — borderline pulses in the 3-5 dB band map
+         *  to 0.0-0.3 (still inconclusive-weighted), strong pulses in
+         *  the 10+ dB band clamp to 1.0. */
+        const val CONFIDENCE_RAMP_DB: Float = 7f
 
         /** Physical sanity bounds on the derived capture rate. A session
          *  that reports fs outside this window is almost certainly a
@@ -161,10 +202,35 @@ class Layer3RPPG : RGBSampleSink {
      *  before the lock. */
     private val finalised = AtomicBoolean(false)
 
+    /** Ingest gate. When false, [onSample] drops incoming samples without
+     *  touching the buffer. Default is true (open) so direct consumers
+     *  and unit tests that drive [onSample] inline keep working unchanged.
+     *
+     *  CDLSession closes the gate around the Layer-2 challenge window —
+     *  deliberate head rotation / blink / smile motion lands in the FFT
+     *  as broadband noise in the 0.7-3 Hz band and tanks the SNR below
+     *  the 3 dB detection threshold. Gating those frames OUT at ingest
+     *  (vs. filtering at [compute]) is cheaper and avoids needing a
+     *  parallel landmark-displacement stream here.
+     *
+     *  Threading: writes via [setGateOpen] from the session coroutine;
+     *  reads in [onSample] from the CameraX analyzer thread. AtomicBoolean
+     *  gives us the lock-free read without a volatile field + synchronised
+     *  pair. The read happens BEFORE `synchronized(this)` so a closed gate
+     *  doesn't even contend the buffer lock. */
+    private val gateOpen = AtomicBoolean(true)
+
+    /** Open or close the ingest gate. Thread-safe; see [gateOpen] kdoc
+     *  for the motion-SNR rationale. Idempotent — calling repeatedly
+     *  with the same value is a no-op. */
+    fun setGateOpen(open: Boolean) { gateOpen.set(open) }
+
     override fun onSample(sample: RGBSample) {
         if (finalised.get()) return
+        if (!gateOpen.get()) return
         synchronized(this) {
             if (finalised.get()) return
+            if (!gateOpen.get()) return
             val n = reds.size
             if (n >= MAX_SAMPLES) return
             if (n == 0) firstTimestampSec = sample.timestampSeconds
@@ -185,6 +251,12 @@ class Layer3RPPG : RGBSampleSink {
         firstTimestampSec = 0.0
         lastTimestampSec = 0.0
         finalised.set(false)
+        // Restore the ingest gate to its fresh-instance state. CDLSession
+        // calls reset() at the top of runLiveness() and then explicitly
+        // closes the gate for the challenge window; re-opening here means
+        // a caller who re-runs a session doesn't inherit a stuck-closed
+        // gate from the previous run.
+        gateOpen.set(true)
     }
 
     /**
@@ -208,7 +280,11 @@ class Layer3RPPG : RGBSampleSink {
         // frames → compute() again. If we latched here, a caller who
         // probed compute() too early would silently freeze the sink
         // and every subsequent onSample would be a no-op.
-        val snap = snapshotIfSufficient(minSamples) ?: return null
+        val preCount = synchronized(this) { reds.size }
+        val snap = snapshotIfSufficient(minSamples) ?: run {
+            Log.d(TAG, "compute: null — insufficient samples ($preCount < $minSamples, lowLight=$lowLight)")
+            return null
+        }
         val n = snap.reds.size
 
         // Derive actual capture rate from timestamps. Guards against:
@@ -295,13 +371,33 @@ class Layer3RPPG : RGBSampleSink {
         val snrDb = 10f * log10((peakPower / max(meanPower, 1e-10f)).toDouble()).toFloat()
 
         val threshold = if (lowLight) SNR_THRESHOLD_DB_LOW_LIGHT else SNR_THRESHOLD_DB_NORMAL
-        return Layer3Result(
+        val bpmInRange = bpm in BPM_IN_RANGE_LO..BPM_IN_RANGE_HI
+        // Zero confidence when the peak isn't a physiologically plausible
+        // heart rate. A hand-held photo swayed well below 0.75 Hz (<45
+        // BPM) or above 110 BPM can clear the SNR threshold yet the
+        // signal is motion, not cardiac. Without this gate the
+        // orchestrator's single L3 slot (confidence only; pulseDetected/
+        // bpmInRange aren't fused on the Python side) would silently
+        // count that sway as a live-pulse vote. Sways INSIDE [45, 110]
+        // remain a risk the SNR threshold + L4 texture + L5 behavioral
+        // layers are responsible for catching. Mirror of
+        // `core/algorithms/layer3_rppg_pos.py::pos_rppg`.
+        val confidence = if (bpmInRange) confidenceForSnr(snrDb, lowLight) else 0f
+        val result = Layer3Result(
             bpm = bpm,
             pulseDetected = snrDb > threshold,
-            bpmInRange = bpm in BPM_IN_RANGE_LO..BPM_IN_RANGE_HI,
-            confidence = confidenceForSnr(snrDb, lowLight),
+            bpmInRange = bpmInRange,
+            confidence = confidence,
             snrDb = snrDb,
         )
+        Log.d(
+            TAG,
+            "compute: n=$n fs=${"%.1f".format(fs)} bpm=${"%.1f".format(bpm)} " +
+                "snrDb=${"%.2f".format(snrDb)} threshold=${"%.1f".format(threshold)} " +
+                "pulse=${result.pulseDetected} bpmInRange=${result.bpmInRange} " +
+                "conf=${"%.3f".format(result.confidence)} lowLight=$lowLight"
+        )
+        return result
     }
 
     // Regular class (not data class): FloatArrays break structural

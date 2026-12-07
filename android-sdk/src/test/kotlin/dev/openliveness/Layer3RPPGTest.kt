@@ -75,7 +75,7 @@ class Layer3RPPGTest {
         val l = Layer3RPPG()
         // Enough for normal mode, not enough for low-light. Confirms the
         // low-light threshold is actually applied (not silently reusing
-        // the normal 300-sample bar).
+        // the normal 360-sample bar).
         feedSineG(l, n = Layer3RPPG.MIN_SAMPLES_LOW_LIGHT - 1)
         assertNull(l.compute(lowLight = true))
         // Same samples DO suffice in normal mode.
@@ -113,21 +113,28 @@ class Layer3RPPGTest {
         val r = l.compute()
         assertNotNull(r)
         r!!
-        // Bin resolution 30/300 = 0.1 Hz → 1 Hz lands on bin 10 exactly.
-        // bpm = 0.1 * 10 * 60 = 60 — expect no float wobble beyond ~0.5.
+        // Bin resolution 30/360 ≈ 0.0833 Hz → 1 Hz lands on bin 12 exactly.
+        // bpm = 0.0833 * 12 * 60 = 60 — expect no float wobble beyond ~0.5.
         assertEquals(60f, r.bpm, 0.5f)
         assertTrue(r.pulseDetected, "pure sine should clear 3 dB threshold")
         assertTrue(r.bpmInRange, "60 BPM is inside [50, 110]")
-        // SNR for a pure monochromatic peak over 24 in-band bins is
-        // ~10·log10(24) ≈ 13.8 dB — well past the +10 dB ramp top → 1.0.
+        // SNR for a pure monochromatic peak over ~27 in-band bins is
+        // ~10·log10(27) ≈ 14.3 dB — well past the +10 dB ramp top → 1.0.
         assertEquals(1f, r.confidence, 0.001f)
     }
 
     @Test
-    fun `out-of-range frequency flags bpmInRange false`() {
+    fun `out-of-range frequency flags bpmInRange false and zeroes confidence`() {
         val l = Layer3RPPG()
         // 2.5 Hz = 150 BPM — inside the valid detection band [0.7, 3.0 Hz]
-        // but outside the valid-user window [50, 110 BPM].
+        // but outside the valid-user window [45, 110 BPM]. Must ALSO
+        // zero confidence so the orchestrator (which only reads
+        // confidence from LayerScores) can't count out-of-band motion
+        // as a live-pulse vote. The same gate applies on the low end
+        // (<45 BPM, e.g. a very slow photo sway); here we exercise the
+        // ceiling branch because 150 BPM is easy to synthesise from a
+        // pure sinusoid and the gate's symmetry is validated at both
+        // boundaries by the Python mirror tests.
         feedSineG(l, n = Layer3RPPG.MIN_SAMPLES_NORMAL, fs = 30f, freqHz = 2.5f)
         val r = l.compute()
         assertNotNull(r)
@@ -135,6 +142,7 @@ class Layer3RPPGTest {
         assertEquals(150f, r.bpm, 0.5f)
         assertTrue(r.pulseDetected)
         assertFalse(r.bpmInRange)
+        assertEquals(0f, r.confidence, 1e-6f)
     }
 
     // MARK: - fs is derived from timestamps, not nominal
@@ -142,10 +150,10 @@ class Layer3RPPGTest {
     @Test
     fun `fs derived from timestamps - 60Hz actual still peaks at 60 BPM`() {
         val l = Layer3RPPG()
-        // 300 samples spanning 5 seconds → fs = 299/5 ≈ 59.8 Hz. If the
-        // code wrongly used NOMINAL_FS = 30, the bin at the 1-Hz drive
-        // would compute as bpm = 30, not 60. This test is specifically
-        // the "did fs come from timestamps" assertion.
+        // MIN_SAMPLES_NORMAL samples spanning (N-1)/fs seconds → derived
+        // fs ≈ 60 Hz. If the code wrongly used NOMINAL_FS = 30, the bin
+        // at the 1-Hz drive would compute as bpm = 30, not 60. This test
+        // is specifically the "did fs come from timestamps" assertion.
         feedSineG(l, n = Layer3RPPG.MIN_SAMPLES_NORMAL, fs = 60f, freqHz = 1f)
         val r = l.compute()
         assertNotNull(r)
@@ -169,10 +177,12 @@ class Layer3RPPGTest {
         assertEquals(normal.bpm, lowLight.bpm, 0.01f)
         assertEquals(normal.snrDb, lowLight.snrDb, 0.01f)
         assertTrue(normal.pulseDetected && lowLight.pulseDetected)
-        // Confidence ramp hits 1.0 in normal mode on a pure sine →
-        // low-light confidence should be exactly 0.7 × that.
+        // Confidence ramp hits 1.0 in normal mode on a pure sine. Since
+        // LOW_LIGHT_CONFIDENCE_SCALE=1.0 (2026-12-03 — see Layer3RPPG
+        // constant kdoc), low-light tracks normal exactly when both
+        // clear their respective threshold+ramp.
         assertEquals(1f, normal.confidence, 0.001f)
-        assertEquals(Layer3RPPG.LOW_LIGHT_CONFIDENCE_SCALE, lowLight.confidence, 0.001f)
+        assertEquals(1f, lowLight.confidence, 0.001f)
     }
 
     // MARK: - State management
@@ -208,14 +218,14 @@ class Layer3RPPGTest {
 
     @Test
     fun `confidenceForSnr normal mode ramps linearly from active threshold`() {
-        // Review M1: ramp must zero at the ACTIVE threshold (3 dB in
-        // normal mode) and hit 1.0 at threshold+10 dB. Prior to the fix
-        // this always anchored at 3 dB regardless of mode, so in low
-        // light the ramp started 1 dB above detection — a session that
-        // just cleared the low-light bar would still report confidence=0.
+        // Ramp zeros at the active threshold (3 dB in normal mode) and
+        // hits 1.0 at threshold+CONFIDENCE_RAMP_DB (7 dB → tops at 10 dB).
+        // 2026-12-03: ramp shortened from 10→7 dB after live-user conf
+        // was stuck at 0.5-0.7 for honest pulses — see constant kdoc.
         assertEquals(0f, Layer3RPPG.confidenceForSnr(3f, lowLight = false), 1e-6f)
-        assertEquals(0.5f, Layer3RPPG.confidenceForSnr(8f, lowLight = false), 1e-6f)
-        assertEquals(1f, Layer3RPPG.confidenceForSnr(13f, lowLight = false), 1e-6f)
+        // Ramp midpoint: at (3 + 7/2) = 6.5 dB → 0.5.
+        assertEquals(0.5f, Layer3RPPG.confidenceForSnr(6.5f, lowLight = false), 1e-6f)
+        assertEquals(1f, Layer3RPPG.confidenceForSnr(10f, lowLight = false), 1e-6f)
         // Below threshold → clamped to 0. Above ramp top → clamped to 1.
         assertEquals(0f, Layer3RPPG.confidenceForSnr(0f, lowLight = false), 1e-6f)
         assertEquals(1f, Layer3RPPG.confidenceForSnr(50f, lowLight = false), 1e-6f)
@@ -223,16 +233,17 @@ class Layer3RPPGTest {
 
     @Test
     fun `confidenceForSnr low-light mode anchors at low-light threshold`() {
-        // Low-light threshold = 2 dB; ramp still 10 dB wide; result then
-        // scaled by LOW_LIGHT_CONFIDENCE_SCALE (=0.7). A session right at
-        // the low-light detection bar must report confidence=0, not a
-        // bogus positive from the old normal-anchor formula.
+        // Low-light threshold = 2 dB; ramp = 7 dB wide;
+        // LOW_LIGHT_CONFIDENCE_SCALE=1.0 since 2026-12-03 (the threshold
+        // relaxation already accounts for noise — no extra damp). A
+        // session right at the low-light detection bar must report
+        // confidence=0, not a bogus positive from the old normal-anchor
+        // formula.
         assertEquals(0f, Layer3RPPG.confidenceForSnr(2f, lowLight = true), 1e-6f)
-        // Ramp midpoint: at (2 + 10/2) = 7 dB → raw 0.5 × 0.7 = 0.35.
-        assertEquals(0.35f, Layer3RPPG.confidenceForSnr(7f, lowLight = true), 1e-6f)
-        // Ramp top: at 12 dB → raw 1.0 × 0.7 = 0.7 (= LOW_LIGHT scale).
-        assertEquals(Layer3RPPG.LOW_LIGHT_CONFIDENCE_SCALE,
-            Layer3RPPG.confidenceForSnr(12f, lowLight = true), 1e-6f)
+        // Ramp midpoint: at (2 + 7/2) = 5.5 dB → 0.5.
+        assertEquals(0.5f, Layer3RPPG.confidenceForSnr(5.5f, lowLight = true), 1e-6f)
+        // Ramp top: at 9 dB → 1.0 (scale is a no-op).
+        assertEquals(1f, Layer3RPPG.confidenceForSnr(9f, lowLight = true), 1e-6f)
     }
 
     // MARK: - Finalise latch (idempotent compute + frozen onSample)
@@ -276,15 +287,73 @@ class Layer3RPPGTest {
         assertEquals(1, l.sampleCount)
     }
 
+    // MARK: - Ingest gate (motion-period exclusion)
+
+    @Test
+    fun `ingest gate defaults open so direct onSample use works unchanged`() {
+        // Fresh instance must accept samples without any explicit
+        // setGateOpen(true) call — all existing tests + any direct
+        // consumer (unit tests, offline tooling) depend on this default.
+        val l = Layer3RPPG()
+        l.onSample(RGBSample(red = 100f, green = 130f, blue = 90f, timestampSeconds = 0.0))
+        assertEquals(1, l.sampleCount)
+    }
+
+    @Test
+    fun `closed ingest gate drops samples on the floor`() {
+        // CDLSession closes the gate around the Layer-2 challenge window
+        // so motion frames never enter the FFT buffer. The drop must be
+        // a no-op: no buffer growth, no timestamp side effects — a frame
+        // arriving during a gaze turn must leave zero trace.
+        val l = Layer3RPPG()
+        l.setGateOpen(false)
+        for (i in 0 until 100) {
+            l.onSample(RGBSample(red = 100f, green = 130f, blue = 90f, timestampSeconds = i / 30.0))
+        }
+        assertEquals(0, l.sampleCount)
+    }
+
+    @Test
+    fun `re-opening gate resumes sample acceptance mid-session`() {
+        // The production flow is: gate OPEN → reset() → gate CLOSED
+        // (challenge) → gate OPEN (extension). Samples collected after
+        // the re-open must land normally. Also verifies that closing
+        // then reopening doesn't accidentally leave the finalised latch
+        // in a bad state — compute on a fresh post-reopen window must
+        // return a non-null result.
+        val l = Layer3RPPG()
+        l.setGateOpen(false)
+        feedSineG(l, n = 60)                 // noise during "challenge"; all dropped
+        assertEquals(0, l.sampleCount)
+        l.setGateOpen(true)
+        feedSineG(l, n = Layer3RPPG.MIN_SAMPLES_NORMAL, freqHz = 1f)
+        assertEquals(Layer3RPPG.MIN_SAMPLES_NORMAL, l.sampleCount)
+        val r = l.compute()
+        assertNotNull(r)
+        assertEquals(60f, r!!.bpm, 0.5f, "post-reopen DFT must see clean sine, not gated prefix")
+    }
+
+    @Test
+    fun `reset re-opens the gate`() {
+        // reset() is the session-restart hook; a stuck-closed gate would
+        // produce silent zero-sample sessions on the second run. Must
+        // restore to the fresh-instance default.
+        val l = Layer3RPPG()
+        l.setGateOpen(false)
+        l.reset()
+        l.onSample(RGBSample(red = 100f, green = 130f, blue = 90f, timestampSeconds = 0.0))
+        assertEquals(1, l.sampleCount, "reset must leave the gate open")
+    }
+
     // MARK: - fs physical sanity bounds (M3)
 
     @Test
     fun `fs above physical cap returns null`() {
         val l = Layer3RPPG()
         // 150 Hz is above MAX_PHYSICAL_FS (90 Hz) — a timestamp-collapse
-        // bug that packs 300 samples into 2 seconds. Pre-fix the DFT
-        // would run with a nonsense frequency axis and silently report
-        // the wrong BPM.
+        // bug that packs MIN_SAMPLES_NORMAL into ~2.4 seconds. Pre-fix
+        // the DFT would run with a nonsense frequency axis and silently
+        // report the wrong BPM.
         feedSineG(l, n = Layer3RPPG.MIN_SAMPLES_NORMAL, fs = 150f, freqHz = 1f)
         assertNull(l.compute())
     }

@@ -15,7 +15,7 @@ plugins {
 //      artifactId=<repo>, ignoring the Gradle `group` below). Version
 //      here must match the tag minus the leading `v`.
 group = "dev.openliveness"
-version = "0.2.0"
+version = "0.3.0"
 
 android {
     namespace = "dev.openliveness"

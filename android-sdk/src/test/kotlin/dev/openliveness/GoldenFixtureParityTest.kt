@@ -80,11 +80,13 @@ class GoldenFixtureParityTest {
             val scores = LayerScores(
                 layer2ChallengeCompleted = ls.getBoolean("layer2_challenge_completed"),
                 layer2ChallengeScore     = ls.getDouble("layer2_challenge_score").toFloat(),
-                // Python has no layer3PulseDetected / layer3BpmInRange in
-                // its LayerScores — orchestrate only reads confidence. We
-                // fill the Kotlin booleans with safe defaults; the drift
-                // test `layer3 booleans do not affect decision` already
-                // pins that they can't shift orchestrator output.
+                // Python's LayerScores grew `layer3_pulse_detected` on
+                // 2026-12-03 to distinguish true abstention from the
+                // task #330 motion-rejection gate. Older fixtures omit
+                // the field; default to false for backward compat.
+                // layer3BpmInRange is not used by the orchestrator math
+                // on either side — kept at the Kotlin default.
+                layer3PulseDetected      = ls.optBoolean("layer3_pulse_detected", false),
                 layer3RppgConfidence     = ls.getDouble("layer3_rppg_confidence").toFloat(),
                 layer4LbpScore           = ls.getDouble("layer4_lbp_score").toFloat(),
                 layer4FourierScore       = ls.getDouble("layer4_fourier_score").toFloat(),
@@ -115,9 +117,6 @@ class GoldenFixtureParityTest {
             assertEquals(expWeights.getDouble("layer4_fourier"), weights.layer4Fourier.toDouble(), EPS_TIGHT, "$name/w.layer4_fourier")
             assertEquals(expWeights.getDouble("layer5"), weights.layer5.toDouble(), EPS_TIGHT, "$name/w.layer5")
 
-            // Weighted score is only meaningful on the non-hard-fail
-            // branch — a missed challenge produces decision=fail with no
-            // weighted sum computed (Python stores 0.0 for that case).
             if (scores.layer2ChallengeCompleted) {
                 val weighted =
                     scores.layer2ChallengeScore  * weights.layer2 +

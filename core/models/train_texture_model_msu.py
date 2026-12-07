@@ -77,7 +77,7 @@ def train(
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, random_state=seed, stratify=y
     )
-    base = LinearSVC(C=1.0, dual="auto", max_iter=5000)
+    base = LinearSVC(C=1.0, dual="auto", max_iter=5000, class_weight="balanced")
     model = CalibratedClassifierCV(base, cv=5, method="sigmoid")
     model.fit(X_train, y_train)
 
